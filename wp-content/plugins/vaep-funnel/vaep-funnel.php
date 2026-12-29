@@ -432,8 +432,10 @@ final class VAEP_Funnel {
 			$title = wp_strip_all_tags($m[0] ?? '');
 			if (stripos($title, 'stream sounds') !== false || stripos($title, 'remote ss') !== false) { $parent = $m[2]; break; }
 		}
-		if ($parent) add_submenu_page($parent, 'VAEP Funnel', 'VAEP Funnel', 'manage_options', 'vaep-funnel', [__CLASS__, 'page']);
-		else add_menu_page('VAEP Funnel', 'VAEP Funnel', 'manage_options', 'vaep-funnel', [__CLASS__, 'page'], 'dashicons-filter', 3);
+		// Always show a top-level sidebar item so the page is easy to find.
+		add_menu_page('VAEP Funnel', 'VAEP Funnel', 'manage_options', 'vaep-funnel', [__CLASS__, 'page'], 'dashicons-filter', 3);
+		// Also list it under the Remote Stream Sounds menu when that menu exists.
+		if ($parent && $parent !== 'vaep-funnel') add_submenu_page($parent, 'VAEP Funnel', 'VAEP Funnel', 'manage_options', 'admin.php?page=vaep-funnel');
 	}
 
 	static function page() {
