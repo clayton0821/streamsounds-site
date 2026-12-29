@@ -78,6 +78,8 @@ final class VAEP_Funnel {
 			'emails' => 1,
 			'notify' => '',
 			'exclude' => '',
+			'alerts' => 1,
+			'alert_to' => '',
 			'key_id' => '',
 			'secret' => '',
 			'from' => '',
@@ -115,9 +117,9 @@ final class VAEP_Funnel {
 		$o = self::opt();
 		if ($r->get_method() === 'POST') {
 			$b = self::body($r);
-			foreach (['key_id', 'from', 'tz', 'notify'] as $k) if (isset($b[$k])) $o[$k] = sanitize_text_field((string) $b[$k]);
+			foreach (['key_id', 'from', 'tz', 'notify', 'alert_to'] as $k) if (isset($b[$k])) $o[$k] = sanitize_text_field((string) $b[$k]);
 			if (!empty($b['secret'])) $o['secret'] = sanitize_text_field((string) $b['secret']);
-			foreach (['delay', 'start', 'end', 'enabled', 'emails'] as $k) if (isset($b[$k])) $o[$k] = (int) $b[$k];
+			foreach (['delay', 'start', 'end', 'enabled', 'emails', 'alerts'] as $k) if (isset($b[$k])) $o[$k] = (int) $b[$k];
 			foreach (['msg_lead', 'msg_quote', 'msg_booked', 'exclude'] as $k) if (isset($b[$k])) $o[$k] = sanitize_textarea_field((string) $b[$k]);
 			update_option(self::OPT, $o, false);
 		}
@@ -385,6 +387,7 @@ final class VAEP_Funnel {
 		$upd = ['texts' => wp_json_encode($L['texts']), 'updated_at' => self::now()];
 		if (preg_match('/^\s*(stop|unsubscribe|cancel|end|quit|stopall)\s*$/i', $text)) $upd['opted_out'] = 1;
 		$wpdb->update(self::table(), $upd, ['id' => $L['id']]);
+		if (!self::is_test($L)) self::alert_text(!empty($upd['opted_out']) ? 'VAEP: ' . self::who($L) . ' opted out of texts.' : 'VAEP: ' . self::who($L) . " replied:\n\"" . substr($text, 0, 300) . "\"\nReply from the 615 line: " . $L['phone']);
 		return ['ok' => true];
 	}
 
@@ -438,9 +441,25 @@ final class VAEP_Funnel {
 			"\n\nJust reply to this email if you have questions.\n\nClayton\nStream Sounds";
 		return ['Your Live Sunday Mix proposal', $body];
 	}
+	/* Text alerts to the owner's phone(s), sent from the Sendblue line at any hour. */
+	static function alert_text($msg) {
+		$o = self::opt();
+		if (empty($o['alerts']) || !$o['alert_to'] || !$o['key_id'] || !$o['secret'] || !$o['from']) return;
+		foreach (preg_split('/[\s,;]+/', $o['alert_to'], -1, PREG_SPLIT_NO_EMPTY) as $to) {
+			if (strlen(preg_replace('/\D/', '', $to)) >= 10) self::send($to, $msg, $o);
+		}
+	}
+	static function who($L) {
+		$name = trim(($L['first_name'] ?? '') . ' ' . ($L['last_name'] ?? '')) ?: ($L['email'] ?? 'Someone');
+		return $name . (!empty($L['church']) ? " ({$L['church']})" : '');
+	}
 	static function notify_team($stage, $row) {
 		if (!$row || self::is_test($row)) return;
 		$L = self::decode($row);
+		$what = ['lead' => 'saved an estimate', 'quote' => 'requested a proposal', 'booked' => 'booked a call'][$stage] ?? $stage;
+		$extra = $L['estimate_total'] ? ' · $' . number_format($L['estimate_total']) . ' total' : '';
+		if ($stage === 'booked') { $when = $L['booking']['_slot'] ?? ''; if ($when) $extra = ' · ' . $when; }
+		self::alert_text("VAEP: " . self::who($L) . " $what$extra\n" . ($L['phone'] ? $L['phone'] . ' · ' : '') . $L['email'] . "\n" . admin_url('admin.php?page=vaep-funnel'));
 		$to = self::opt('notify') ?: get_option('admin_email');
 		if (!$to) return;
 		$label = self::STAGES[$stage] ?? $stage;
@@ -476,6 +495,8 @@ final class VAEP_Funnel {
 			$o['emails'] = empty($_POST['emails']) ? 0 : 1;
 			$o['notify'] = sanitize_text_field(wp_unslash($_POST['notify'] ?? ''));
 			$o['exclude'] = sanitize_textarea_field(wp_unslash($_POST['exclude'] ?? ''));
+			$o['alerts'] = empty($_POST['alerts']) ? 0 : 1;
+			$o['alert_to'] = sanitize_text_field(wp_unslash($_POST['alert_to'] ?? ''));
 			update_option(self::OPT, $o, false);
 			echo '<div class="notice notice-success"><p>Saved.</p></div>';
 		}
