@@ -90,7 +90,13 @@ final class VAEP_Funnel {
 			'msg_booked' => "Hey {first}, Clayton with Stream Sounds. Thanks for booking a call. You're set for {when}. On the call we'll listen to a recent stream with you, talk through your mixer and team, and answer any questions about price and getting started. If you can, have a link to a recent stream handy.",
 		];
 	}
-	static function opt($k = null) { $o = wp_parse_args(get_option(self::OPT, []), self::defaults()); return $k ? $o[$k] : $o; }
+	static function opt($k = null) {
+		$saved = get_option(self::OPT, []);
+		if (!is_array($saved)) $saved = [];
+		$o = wp_parse_args($saved, self::defaults());
+		if (empty($saved['hook_token'])) { $saved['hook_token'] = $o['hook_token']; update_option(self::OPT, $saved, false); }
+		return $k ? $o[$k] : $o;
+	}
 
 	/* ---------------- REST ---------------- */
 	static function routes() {
@@ -101,6 +107,24 @@ final class VAEP_Funnel {
 		$adm = ['permission_callback' => function () { return current_user_can('manage_options'); }];
 		register_rest_route('vaep/v1', '/leads', $adm + ['methods' => 'GET', 'callback' => [__CLASS__, 'list_leads']]);
 		register_rest_route('vaep/v1', '/leads/(?P<id>\d+)', $adm + ['methods' => 'POST', 'callback' => [__CLASS__, 'update_lead']]);
+		register_rest_route('vaep/v1', '/settings', $adm + ['methods' => 'GET, POST', 'callback' => [__CLASS__, 'settings_api']]);
+	}
+
+	static function settings_api($r) {
+		$o = self::opt();
+		if ($r->get_method() === 'POST') {
+			$b = self::body($r);
+			foreach (['key_id', 'from', 'tz', 'notify'] as $k) if (isset($b[$k])) $o[$k] = sanitize_text_field((string) $b[$k]);
+			if (!empty($b['secret'])) $o['secret'] = sanitize_text_field((string) $b['secret']);
+			foreach (['delay', 'start', 'end', 'enabled', 'emails'] as $k) if (isset($b[$k])) $o[$k] = (int) $b[$k];
+			foreach (['msg_lead', 'msg_quote', 'msg_booked'] as $k) if (isset($b[$k])) $o[$k] = sanitize_textarea_field((string) $b[$k]);
+			update_option(self::OPT, $o, false);
+		}
+		$out = $o;
+		$out['secret'] = $o['secret'] === '' ? '' : 'saved';
+		unset($out['hook_token']);
+		$out['webhook_url'] = add_query_arg('t', $o['hook_token'], rest_url('vaep/v1/sendblue'));
+		return $out;
 	}
 
 	static function body($r) {
