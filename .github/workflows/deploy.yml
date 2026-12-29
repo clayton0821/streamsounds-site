@@ -1,0 +1,20 @@
+name: Deploy to WP Engine
+on:
+  push:
+    branches: [main]
+    paths: ["wp-content/plugins/vaep-funnel/**", ".github/workflows/deploy.yml"]
+  workflow_dispatch:
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Deploy VAEP Funnel plugin
+        uses: wpengine/github-action-wpe-site-deploy@v3
+        with:
+          WPE_SSHG_KEY_PRIVATE: ${{ secrets.WPE_SSHG_KEY_PRIVATE }}
+          WPE_ENV: worshiptracks
+          SRC_PATH: "wp-content/plugins/vaep-funnel/"
+          REMOTE_PATH: "wp-content/plugins/vaep-funnel/"
+          FLAGS: -azvr --inplace --delete --exclude=".*"
+          CACHE_CLEAR: TRUE
