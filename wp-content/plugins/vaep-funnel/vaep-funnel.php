@@ -77,6 +77,7 @@ final class VAEP_Funnel {
 			'enabled' => 0,
 			'emails' => 1,
 			'notify' => '',
+			'exclude' => '',
 			'key_id' => '',
 			'secret' => '',
 			'from' => '',
@@ -117,7 +118,7 @@ final class VAEP_Funnel {
 			foreach (['key_id', 'from', 'tz', 'notify'] as $k) if (isset($b[$k])) $o[$k] = sanitize_text_field((string) $b[$k]);
 			if (!empty($b['secret'])) $o['secret'] = sanitize_text_field((string) $b['secret']);
 			foreach (['delay', 'start', 'end', 'enabled', 'emails'] as $k) if (isset($b[$k])) $o[$k] = (int) $b[$k];
-			foreach (['msg_lead', 'msg_quote', 'msg_booked'] as $k) if (isset($b[$k])) $o[$k] = sanitize_textarea_field((string) $b[$k]);
+			foreach (['msg_lead', 'msg_quote', 'msg_booked', 'exclude'] as $k) if (isset($b[$k])) $o[$k] = sanitize_textarea_field((string) $b[$k]);
 			update_option(self::OPT, $o, false);
 		}
 		$out = $o;
@@ -261,12 +262,36 @@ final class VAEP_Funnel {
 		$row['estimate_total'] = (int) $row['estimate_total'];
 		return $row;
 	}
+	/* Test submissions: example/test addresses, "test" names, site admins' own emails, and the exclude list in settings. */
+	static function test_list() {
+		static $list = null;
+		if ($list !== null) return $list;
+		$o = self::opt();
+		$list = preg_split('/[\s,;]+/', strtolower($o['exclude'] . ' ' . $o['notify'] . ' ' . get_option('admin_email')), -1, PREG_SPLIT_NO_EMPTY);
+		foreach (get_users(['role__in' => ['administrator'], 'fields' => ['user_email']]) as $u) $list[] = strtolower($u->user_email);
+		return $list;
+	}
+	static function is_test($L) {
+		$email = strtolower($L['email'] ?? '');
+		$domain = substr(strrchr($email, '@') ?: '', 1);
+		if (in_array($domain, ['example.com', 'example.org', 'test.com', 'mailinator.com'], true)) return true;
+		if (preg_match('/(^|[^a-z])test([^a-z]|$)/i', ($L['first_name'] ?? '') . ' ' . ($L['last_name'] ?? '') . ' ' . ($L['church'] ?? '') . ' ' . strtok($email, '@'))) return true;
+		$phone = preg_replace('/\D/', '', $L['phone'] ?? '');
+		if ($phone && preg_match('/^1?555/', $phone)) return true;
+		foreach (self::test_list() as $x) {
+			if ($x === $email || ($x[0] === '@' && $domain === substr($x, 1)) || ($x === $domain)) return true;
+			$xd = preg_replace('/\D/', '', $x);
+			if ($phone && strlen($xd) >= 10 && substr($phone, -10) === substr($xd, -10)) return true;
+		}
+		return false;
+	}
 	static function list_leads($r) {
 		global $wpdb;
 		$days = max(1, min(3650, (int) ($r['days'] ?: 30)));
 		$since = gmdate('Y-m-d H:i:s', time() - $days * DAY_IN_SECONDS);
 		$rows = $wpdb->get_results($wpdb->prepare('SELECT * FROM ' . self::table() . ' WHERE created_at >= %s OR updated_at >= %s ORDER BY updated_at DESC LIMIT 2000', $since, $since), ARRAY_A);
-		return array_map([__CLASS__, 'decode'], $rows ?: []);
+		$rows = array_values(array_filter($rows ?: [], function ($L) { return !self::is_test($L); }));
+		return array_map([__CLASS__, 'decode'], $rows);
 	}
 	static function update_lead($r) {
 		global $wpdb;
@@ -299,6 +324,7 @@ final class VAEP_Funnel {
 		$rows = $wpdb->get_results($wpdb->prepare("SELECT * FROM " . self::table() . " WHERE texted_stage='' AND opted_out=0 AND lost=0 AND phone<>'' AND text_due_at IS NOT NULL AND text_due_at <= %s ORDER BY text_due_at ASC LIMIT 10", self::now()), ARRAY_A);
 		foreach ($rows ?: [] as $row) {
 			$L = self::decode($row);
+			if (self::is_test($L)) { $wpdb->update(self::table(), ['texted_stage' => 'skip'], ['id' => $L['id']]); continue; }
 			if ($L['stage'] === 'converted') { $wpdb->update(self::table(), ['texted_stage' => 'skip'], ['id' => $L['id']]); continue; }
 			$msg = self::render($o['msg_' . $L['stage']] ?? '', $L);
 			if (!$msg) continue;
@@ -413,7 +439,7 @@ final class VAEP_Funnel {
 		return ['Your Live Sunday Mix proposal', $body];
 	}
 	static function notify_team($stage, $row) {
-		if (!$row) return;
+		if (!$row || self::is_test($row)) return;
 		$L = self::decode($row);
 		$to = self::opt('notify') ?: get_option('admin_email');
 		if (!$to) return;
@@ -449,6 +475,7 @@ final class VAEP_Funnel {
 			$o['enabled'] = empty($_POST['enabled']) ? 0 : 1;
 			$o['emails'] = empty($_POST['emails']) ? 0 : 1;
 			$o['notify'] = sanitize_text_field(wp_unslash($_POST['notify'] ?? ''));
+			$o['exclude'] = sanitize_textarea_field(wp_unslash($_POST['exclude'] ?? ''));
 			update_option(self::OPT, $o, false);
 			echo '<div class="notice notice-success"><p>Saved.</p></div>';
 		}
