@@ -1,0 +1,434 @@
+<?php
+/**
+ * Plugin Name: VAEP Funnel
+ * Description: Lead pipeline for the Live Sunday Mix funnel (lead captured, quote generated, call booked, converted) with Sendblue first texts.
+ * Version: 1.0.0
+ * Author: Stream Sounds
+ */
+
+if (!defined('ABSPATH')) exit;
+
+define('VAEP_VER', '1.0.0');
+define('VAEP_DB', '1');
+
+final class VAEP_Funnel {
+	const STAGES = ['lead' => 'Lead captured', 'quote' => 'Quote generated', 'booked' => 'Call booked', 'converted' => 'Converted'];
+	const RANK = ['lead' => 1, 'quote' => 2, 'booked' => 3, 'converted' => 4];
+	const OPT = 'vaep_settings';
+
+	static function table() { global $wpdb; return $wpdb->prefix . 'ss_vaep_leads'; }
+
+	static function init() {
+		register_activation_hook(__FILE__, [__CLASS__, 'install']);
+		register_deactivation_hook(__FILE__, function () { wp_clear_scheduled_hook('vaep_tick'); });
+		add_action('plugins_loaded', [__CLASS__, 'maybe_upgrade']);
+		add_action('rest_api_init', [__CLASS__, 'routes']);
+		add_filter('rest_post_dispatch', [__CLASS__, 'watch_booking'], 10, 3);
+		add_action('admin_menu', [__CLASS__, 'menu'], 999);
+		add_filter('cron_schedules', function ($s) { $s['vaep_minute'] = ['interval' => 60, 'display' => 'Every minute (VAEP)']; return $s; });
+		add_action('vaep_tick', [__CLASS__, 'process_texts']);
+		add_action('init', function () { if (!wp_next_scheduled('vaep_tick')) wp_schedule_event(time() + 60, 'vaep_minute', 'vaep_tick'); });
+	}
+
+	static function install() {
+		global $wpdb;
+		require_once ABSPATH . 'wp-admin/includes/upgrade.php';
+		$t = self::table();
+		$c = $wpdb->get_charset_collate();
+		dbDelta("CREATE TABLE $t (
+			id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+			email varchar(190) NOT NULL,
+			first_name varchar(100) NOT NULL DEFAULT '',
+			last_name varchar(100) NOT NULL DEFAULT '',
+			phone varchar(40) NOT NULL DEFAULT '',
+			church varchar(190) NOT NULL DEFAULT '',
+			role varchar(80) NOT NULL DEFAULT '',
+			stage varchar(20) NOT NULL DEFAULT 'lead',
+			lost tinyint(1) NOT NULL DEFAULT 0,
+			estimate_total int(11) NOT NULL DEFAULT 0,
+			estimate longtext NULL,
+			quote longtext NULL,
+			booking longtext NULL,
+			tracking longtext NULL,
+			notes longtext NULL,
+			texts longtext NULL,
+			consent_at datetime NULL,
+			consent_page varchar(255) NOT NULL DEFAULT '',
+			text_due_at datetime NULL,
+			texted_stage varchar(20) NOT NULL DEFAULT '',
+			opted_out tinyint(1) NOT NULL DEFAULT 0,
+			stage_at datetime NOT NULL,
+			created_at datetime NOT NULL,
+			updated_at datetime NOT NULL,
+			PRIMARY KEY  (id),
+			UNIQUE KEY email (email),
+			KEY stage (stage),
+			KEY created_at (created_at),
+			KEY text_due_at (text_due_at)
+		) $c;");
+		update_option('vaep_db', VAEP_DB);
+		if (!get_option(self::OPT)) update_option(self::OPT, self::defaults(), false);
+	}
+
+	static function maybe_upgrade() { if (get_option('vaep_db') !== VAEP_DB) self::install(); }
+
+	static function defaults() {
+		return [
+			'enabled' => 0,
+			'emails' => 1,
+			'notify' => '',
+			'key_id' => '',
+			'secret' => '',
+			'from' => '',
+			'delay' => 5,
+			'tz' => 'America/Chicago',
+			'start' => 8,
+			'end' => 21,
+			'hook_token' => wp_generate_password(24, false),
+			'msg_lead' => "Hey {first}, it's Clayton with Stream Sounds. Saw you put together a livestream estimate for {services}x a week at {length}. What did you think of the pricing? Any questions I can answer, or anything about your stream you'd want us to look at?",
+			'msg_quote' => "Hey {first}, Clayton with Stream Sounds. Got your proposal request for {church}. Before I send it over, what's the biggest thing you'd want fixed in your livestream sound right now? And did the {term} pricing land OK, or anything you want me to explain?",
+			'msg_booked' => "Hey {first}, Clayton with Stream Sounds. Thanks for booking a call. You're set for {when}. On the call we'll listen to a recent stream with you, talk through your mixer and team, and answer any questions about price and getting started. If you can, have a link to a recent stream handy.",
+		];
+	}
+	static function opt($k = null) { $o = wp_parse_args(get_option(self::OPT, []), self::defaults()); return $k ? $o[$k] : $o; }
+
+	/* ---------------- REST ---------------- */
+	static function routes() {
+		$pub = ['methods' => 'POST', 'permission_callback' => '__return_true'];
+		register_rest_route('vaep/v1', '/lead', $pub + ['callback' => function ($r) { return self::ingest($r, 'lead'); }]);
+		register_rest_route('vaep/v1', '/quote', $pub + ['callback' => function ($r) { return self::ingest($r, 'quote'); }]);
+		register_rest_route('vaep/v1', '/sendblue', $pub + ['callback' => [__CLASS__, 'inbound']]);
+		$adm = ['permission_callback' => function () { return current_user_can('manage_options'); }];
+		register_rest_route('vaep/v1', '/leads', $adm + ['methods' => 'GET', 'callback' => [__CLASS__, 'list_leads']]);
+		register_rest_route('vaep/v1', '/leads/(?P<id>\d+)', $adm + ['methods' => 'POST', 'callback' => [__CLASS__, 'update_lead']]);
+	}
+
+	static function body($r) {
+		$b = json_decode($r->get_body(), true);
+		if (!is_array($b)) $b = $r->get_params();
+		return is_array($b) ? $b : [];
+	}
+	static function ip() { return sanitize_text_field($_SERVER['HTTP_X_FORWARDED_FOR'] ?? $_SERVER['REMOTE_ADDR'] ?? ''); }
+	static function limited() {
+		$k = 'vaep_rl_' . md5(self::ip());
+		$n = (int) get_transient($k);
+		if ($n >= 30) return true;
+		set_transient($k, $n + 1, HOUR_IN_SECONDS);
+		return false;
+	}
+	static function now() { return current_time('mysql', true); }
+	static function clean_tracking($t) {
+		if (!is_array($t)) return [];
+		$out = [];
+		foreach ($t as $k => $v) if (is_scalar($v) && count($out) < 30) $out[sanitize_key($k)] = substr(sanitize_text_field((string) $v), 0, 300);
+		return $out;
+	}
+	static function clean_arr($a, $depth = 0) {
+		if (!is_array($a) || $depth > 2) return [];
+		$o = [];
+		foreach ($a as $k => $v) {
+			if (count($o) >= 40) break;
+			$o[sanitize_key($k)] = is_array($v) ? self::clean_arr($v, $depth + 1) : substr(sanitize_text_field((string) $v), 0, 500);
+		}
+		return $o;
+	}
+
+	static function ingest($r, $stage) {
+		if (self::limited()) return new WP_REST_Response(['ok' => false, 'error' => 'rate'], 429);
+		$b = self::body($r);
+		$email = strtolower(sanitize_email($b['email'] ?? ''));
+		if (!is_email($email)) return new WP_REST_Response(['ok' => false, 'error' => 'email'], 400);
+		$f = [
+			'first_name' => substr(sanitize_text_field($b['first'] ?? ''), 0, 100),
+			'last_name' => substr(sanitize_text_field($b['last'] ?? ''), 0, 100),
+			'phone' => substr(preg_replace('/[^0-9+]/', '', (string) ($b['phone'] ?? '')), 0, 40),
+			'church' => substr(sanitize_text_field($b['church'] ?? ''), 0, 190),
+			'role' => substr(sanitize_text_field($b['role'] ?? ''), 0, 80),
+		];
+		$extra = [];
+		if (isset($b['estimate_total'])) $extra['estimate_total'] = (int) $b['estimate_total'];
+		if ($stage === 'lead') $extra['estimate'] = wp_json_encode(self::clean_arr(array_intersect_key($b, array_flip(['services', 'length_blocks', 'term_months', 'estimate_total']))));
+		if ($stage === 'quote') {
+			$q = self::clean_arr($b['quote'] ?? []);
+			if (!empty($b['summary'])) $q['summary'] = substr(sanitize_text_field($b['summary']), 0, 500);
+			$extra['quote'] = wp_json_encode($q);
+			if (!empty($q['total'])) $extra['estimate_total'] = (int) $q['total'];
+		}
+		$trk = self::clean_tracking($b['tracking'] ?? []);
+		$page = esc_url_raw(substr((string) ($b['page'] ?? ''), 0, 255));
+		$before = self::get_by_email($email);
+		$id = self::upsert($email, $f, $extra, $stage, $trk, $page);
+		self::emails($stage, $email, $before);
+		return ['ok' => true, 'id' => $id];
+	}
+
+	static function get_by_email($email) {
+		global $wpdb;
+		return $wpdb->get_row($wpdb->prepare('SELECT * FROM ' . self::table() . ' WHERE email=%s', $email), ARRAY_A);
+	}
+
+	static function upsert($email, $fields, $extra, $stage, $tracking = [], $page = '') {
+		global $wpdb;
+		$t = self::table();
+		$now = self::now();
+		$row = self::get_by_email($email);
+		$fields = array_filter($fields, function ($v) { return $v !== '' && $v !== null; });
+		$delay = max(0, (int) self::opt('delay'));
+		if (!$row) {
+			$data = array_merge(['email' => $email, 'stage' => $stage, 'stage_at' => $now, 'created_at' => $now, 'updated_at' => $now,
+				'tracking' => wp_json_encode($tracking), 'consent_at' => $now, 'consent_page' => $page,
+				'text_due_at' => gmdate('Y-m-d H:i:s', time() + $delay * 60), 'notes' => '[]', 'texts' => '[]'], $fields, $extra);
+			$wpdb->insert($t, $data);
+			return (int) $wpdb->insert_id;
+		}
+		$data = array_merge($fields, $extra, ['updated_at' => $now]);
+		if (self::RANK[$stage] > (self::RANK[$row['stage']] ?? 0)) {
+			$data['stage'] = $stage;
+			$data['stage_at'] = $now;
+			$data['lost'] = 0;
+		}
+		if (!$row['texted_stage'] && empty($row['text_due_at'])) $data['text_due_at'] = gmdate('Y-m-d H:i:s', time() + $delay * 60);
+		if ($tracking && $row['tracking'] === '[]') $data['tracking'] = wp_json_encode($tracking);
+		if (!$row['consent_at']) { $data['consent_at'] = $now; $data['consent_page'] = $page; }
+		$wpdb->update($t, $data, ['id' => $row['id']]);
+		return (int) $row['id'];
+	}
+
+	/* Booked calls: watch the scheduler's confirm endpoint and move the lead. */
+	static function watch_booking($res, $server, $req) {
+		$route = $req->get_route();
+		if (strpos($route, '/ss/v1/book-confirm') !== 0 && strpos($route, '/ss/v1/agent-book') !== 0) return $res;
+		if (!($res instanceof WP_REST_Response) || $res->get_status() >= 300) return $res;
+		$data = $res->get_data();
+		if (is_array($data) && isset($data['ok']) && !$data['ok']) return $res;
+		$p = json_decode($req->get_body(), true);
+		if (!is_array($p)) $p = $req->get_params();
+		$flat = self::flatten($p);
+		if (is_array($data)) $flat = array_merge(self::flatten($data, 'res_'), $flat);
+		$email = '';
+		foreach ($flat as $k => $v) if (stripos($k, 'email') !== false && is_email($v)) { $email = strtolower($v); break; }
+		if (!$email) return $res;
+		$pick = function ($needles) use ($flat) { foreach ($flat as $k => $v) foreach ($needles as $n) if (stripos($k, $n) !== false && $v !== '') return $v; return ''; };
+		$f = ['first_name' => $pick(['first']), 'last_name' => $pick(['last']), 'phone' => preg_replace('/[^0-9+]/', '', $pick(['phone', 'mobile'])), 'church' => $pick(['church'])];
+		$booking = array_intersect_key($flat, array_flip(array_filter(array_keys($flat), function ($k) { return !preg_match('/token|nonce|secret|password/i', $k); })));
+		$booking['_when_utc'] = self::now();
+		foreach (['start', 'slot', 'time', 'when', 'iso'] as $n) if ($v = $pick([$n])) { $booking['_slot'] = $v; break; }
+		self::upsert($email, array_map('sanitize_text_field', $f), ['booking' => wp_json_encode(self::clean_arr($booking))], 'booked');
+		self::notify_team('booked', self::get_by_email($email));
+		return $res;
+	}
+	static function flatten($a, $pre = '') {
+		$o = [];
+		if (!is_array($a)) return $o;
+		foreach ($a as $k => $v) {
+			if (is_array($v)) {
+				$isList = array_keys($v) === range(0, count($v) - 1);
+				if ($isList && $v && !is_array(reset($v))) $o[$pre . $k] = implode(', ', array_map('strval', $v));
+				else $o += self::flatten($v, $pre . $k . '_');
+			} elseif (is_scalar($v)) $o[$pre . $k] = (string) $v;
+		}
+		return $o;
+	}
+
+	/* ---------------- Admin API ---------------- */
+	static function decode($row) {
+		foreach (['estimate', 'quote', 'booking', 'tracking', 'notes', 'texts'] as $k) $row[$k] = json_decode($row[$k] ?: 'null', true) ?: [];
+		$row['id'] = (int) $row['id'];
+		$row['estimate_total'] = (int) $row['estimate_total'];
+		return $row;
+	}
+	static function list_leads($r) {
+		global $wpdb;
+		$days = max(1, min(3650, (int) ($r['days'] ?: 30)));
+		$since = gmdate('Y-m-d H:i:s', time() - $days * DAY_IN_SECONDS);
+		$rows = $wpdb->get_results($wpdb->prepare('SELECT * FROM ' . self::table() . ' WHERE created_at >= %s OR updated_at >= %s ORDER BY updated_at DESC LIMIT 2000', $since, $since), ARRAY_A);
+		return array_map([__CLASS__, 'decode'], $rows ?: []);
+	}
+	static function update_lead($r) {
+		global $wpdb;
+		$id = (int) $r['id'];
+		$row = $wpdb->get_row($wpdb->prepare('SELECT * FROM ' . self::table() . ' WHERE id=%d', $id), ARRAY_A);
+		if (!$row) return new WP_Error('nf', 'Not found', ['status' => 404]);
+		$b = self::body($r);
+		$data = ['updated_at' => self::now()];
+		if (!empty($b['stage']) && isset(self::STAGES[$b['stage']])) { $data['stage'] = $b['stage']; $data['stage_at'] = self::now(); $data['lost'] = 0; }
+		if (isset($b['lost'])) $data['lost'] = $b['lost'] ? 1 : 0;
+		if (isset($b['opted_out'])) $data['opted_out'] = $b['opted_out'] ? 1 : 0;
+		if (!empty($b['note'])) {
+			$n = json_decode($row['notes'] ?: '[]', true) ?: [];
+			$u = wp_get_current_user();
+			$n[] = ['at' => self::now(), 'by' => $u->display_name, 'text' => substr(sanitize_textarea_field($b['note']), 0, 2000)];
+			$data['notes'] = wp_json_encode($n);
+		}
+		$wpdb->update(self::table(), $data, ['id' => $id]);
+		return self::decode($wpdb->get_row($wpdb->prepare('SELECT * FROM ' . self::table() . ' WHERE id=%d', $id), ARRAY_A));
+	}
+
+	/* ---------------- Sendblue ---------------- */
+	static function process_texts() {
+		$o = self::opt();
+		if (!$o['enabled'] || !$o['key_id'] || !$o['secret'] || !$o['from']) return;
+		$tz = new DateTimeZone($o['tz'] ?: 'America/Chicago');
+		$h = (int) (new DateTime('now', $tz))->format('G');
+		if ($h < (int) $o['start'] || $h >= (int) $o['end']) return;
+		global $wpdb;
+		$rows = $wpdb->get_results($wpdb->prepare("SELECT * FROM " . self::table() . " WHERE texted_stage='' AND opted_out=0 AND lost=0 AND phone<>'' AND text_due_at IS NOT NULL AND text_due_at <= %s ORDER BY text_due_at ASC LIMIT 10", self::now()), ARRAY_A);
+		foreach ($rows ?: [] as $row) {
+			$L = self::decode($row);
+			if ($L['stage'] === 'converted') { $wpdb->update(self::table(), ['texted_stage' => 'skip'], ['id' => $L['id']]); continue; }
+			$msg = self::render($o['msg_' . $L['stage']] ?? '', $L);
+			if (!$msg) continue;
+			$res = self::send($L['phone'], $msg, $o);
+			$texts = $L['texts'];
+			$texts[] = ['at' => self::now(), 'dir' => 'out', 'stage' => $L['stage'], 'text' => $msg, 'ok' => $res['ok'], 'info' => $res['info']];
+			$upd = ['texts' => wp_json_encode($texts)];
+			if ($res['ok']) $upd['texted_stage'] = $L['stage'];
+			else $upd['text_due_at'] = gmdate('Y-m-d H:i:s', time() + 15 * 60);
+			$wpdb->update(self::table(), $upd, ['id' => $L['id']]);
+		}
+	}
+	static function e164($p) {
+		$d = preg_replace('/\D/', '', $p);
+		if (strlen($d) === 10) return '+1' . $d;
+		if (strlen($d) === 11 && $d[0] === '1') return '+' . $d;
+		return '+' . $d;
+	}
+	static function render($tpl, $L) {
+		$e = $L['estimate']; $q = $L['quote']; $bk = $L['booking'];
+		$lens = ['', '30 minutes', '1 hour', '1.5 hours', '2 hours'];
+		$len = $q['length'] ?? ($lens[(int) ($e['length_blocks'] ?? 0)] ?? '');
+		$term = $q['term'] ?? (!empty($e['term_months']) ? ((int) $e['term_months'] === 3 ? '90-day' : (int) $e['term_months'] . '-month') : '');
+		$when = $bk['_slot'] ?? '';
+		if ($when && strtotime($when)) {
+			$dt = new DateTime($when);
+			$dt->setTimezone(new DateTimeZone(self::opt('tz') ?: 'America/Chicago'));
+			$when = $dt->format('l, F j \a\t g:i A T');
+		}
+		$map = ['{first}' => $L['first_name'] ?: 'there', '{church}' => $L['church'] ?: 'your church', '{services}' => $q['services'] ?? ($e['services'] ?? ''),
+			'{length}' => $len, '{term}' => $term, '{when}' => $when ?: 'the time you picked'];
+		return trim(strtr($tpl, $map));
+	}
+	static function send($phone, $msg, $o) {
+		$r = wp_remote_post('https://api.sendblue.co/api/send-message', [
+			'timeout' => 15,
+			'headers' => ['sb-api-key-id' => $o['key_id'], 'sb-api-secret-key' => $o['secret'], 'Content-Type' => 'application/json'],
+			'body' => wp_json_encode(['number' => self::e164($phone), 'from_number' => self::e164($o['from']), 'content' => $msg]),
+		]);
+		if (is_wp_error($r)) return ['ok' => false, 'info' => $r->get_error_message()];
+		$code = wp_remote_retrieve_response_code($r);
+		return ['ok' => $code >= 200 && $code < 300, 'info' => 'HTTP ' . $code . ' ' . substr(wp_remote_retrieve_body($r), 0, 200)];
+	}
+	/* Sendblue webhook: replies and STOP. Point Sendblue's "receive" webhook at /wp-json/vaep/v1/sendblue?t=<token>. */
+	static function inbound($r) {
+		if (!hash_equals((string) self::opt('hook_token'), (string) $r->get_param('t'))) return new WP_REST_Response(['ok' => false], 403);
+		$b = self::body($r);
+		if (!empty($b['is_outbound']) || (isset($b['status']) && !isset($b['content']))) return ['ok' => true];
+		$from = preg_replace('/\D/', '', (string) ($b['from_number'] ?? $b['number'] ?? ''));
+		$text = substr(sanitize_textarea_field((string) ($b['content'] ?? '')), 0, 2000);
+		if (!$from || $text === '') return ['ok' => true];
+		global $wpdb;
+		$last10 = substr($from, -10);
+		$row = $wpdb->get_row($wpdb->prepare('SELECT * FROM ' . self::table() . ' WHERE phone LIKE %s ORDER BY updated_at DESC LIMIT 1', '%' . $wpdb->esc_like($last10)), ARRAY_A);
+		if (!$row) return ['ok' => true];
+		$L = self::decode($row);
+		$L['texts'][] = ['at' => self::now(), 'dir' => 'in', 'text' => $text];
+		$upd = ['texts' => wp_json_encode($L['texts']), 'updated_at' => self::now()];
+		if (preg_match('/^\s*(stop|unsubscribe|cancel|end|quit|stopall)\s*$/i', $text)) $upd['opted_out'] = 1;
+		$wpdb->update(self::table(), $upd, ['id' => $L['id']]);
+		return ['ok' => true];
+	}
+
+
+	/* ---------------- Emails ---------------- */
+	static function emails($stage, $email, $before) {
+		$row = self::get_by_email($email);
+		if (!$row) return;
+		$L = self::decode($row);
+		$sentKey = 'emailed_' . $stage;
+		$notes = $L['notes'];
+		foreach ($notes as $n) if (($n['sys'] ?? '') === $sentKey) return; /* one email per stage per lead */
+		if (self::opt('emails')) {
+			$m = $stage === 'lead' ? self::estimate_email($L) : self::proposal_email($L);
+			if ($m) wp_mail($L['email'], $m[0], $m[1], ['Content-Type: text/plain; charset=UTF-8']);
+		}
+		self::notify_team($stage, $row);
+		$notes[] = ['at' => self::now(), 'by' => 'system', 'sys' => $sentKey, 'text' => ($stage === 'lead' ? 'Estimate' : 'Proposal') . ' email sent to lead.'];
+		global $wpdb;
+		$wpdb->update(self::table(), ['notes' => wp_json_encode($notes)], ['id' => $L['id']]);
+	}
+	static function lines($L) {
+		$e = $L['estimate']; $q = $L['quote'];
+		$lens = ['', '30 minutes', '1 hour', '1.5 hours', '2 hours'];
+		$out = [];
+		$svc = $q['services'] ?? ($e['services'] ?? '');
+		if ($svc) $out[] = 'Services each week: ' . $svc;
+		$len = $q['length'] ?? ($lens[(int) ($e['length_blocks'] ?? 0)] ?? '');
+		if ($len) $out[] = 'Length of each service: ' . $len;
+		$tm = $q['term'] ?? (!empty($e['term_months']) ? ((int) $e['term_months'] === 3 ? '90 days' : (int) $e['term_months'] . ' months') : '');
+		if ($tm) $out[] = 'Term: ' . $tm;
+		if (!empty($q['upfront'])) $out[] = 'Up front: ' . $q['upfront'];
+		if (!empty($q['monthly'])) $out[] = 'Monthly: $' . number_format((int) $q['monthly']);
+		if (!empty($q['plugin_bundle']) && $q['plugin_bundle'] !== 'no') $out[] = 'Pro plugin bundle: yes';
+		if ($L['estimate_total']) $out[] = 'Estimated total for your term: $' . number_format($L['estimate_total']);
+		return implode("\n", $out);
+	}
+	static function estimate_email($L) {
+		$first = $L['first_name'] ?: 'there';
+		$body = "Hi $first,\n\nHere's the livestream mixing estimate you just built with Stream Sounds:\n\n" . self::lines($L) .
+			"\n\nYou can change your answers and see the price update any time here:\n" . home_url('/livestream-mix-cost-calculator/') .
+			"\n\nWhen you're ready, book a quick call and we'll listen to a recent stream with you and answer any questions:\n" . home_url('/talk-about-your-livestream/') .
+			"\n\nJust reply to this email if you have questions.\n\nClayton\nStream Sounds";
+		return ['Your Live Sunday Mix estimate', $body];
+	}
+	static function proposal_email($L) {
+		$first = $L['first_name'] ?: 'there';
+		$church = $L['church'] ? ' for ' . $L['church'] : '';
+		$body = "Hi $first,\n\nThanks for asking for a proposal$church. Here's what you put together:\n\n" . self::lines($L) .
+			"\n\nThe next step is a 15-minute call by phone or video. We'll listen to a recent stream with you, talk through your mixer and team, and finalize your proposal together. Pick a time here:\n" . home_url('/talk-about-your-livestream/') .
+			"\n\nJust reply to this email if you have questions.\n\nClayton\nStream Sounds";
+		return ['Your Live Sunday Mix proposal', $body];
+	}
+	static function notify_team($stage, $row) {
+		if (!$row) return;
+		$L = self::decode($row);
+		$to = self::opt('notify') ?: get_option('admin_email');
+		if (!$to) return;
+		$label = self::STAGES[$stage] ?? $stage;
+		$name = trim($L['first_name'] . ' ' . $L['last_name']) ?: $L['email'];
+		$body = "$label: $name" . ($L['church'] ? " ({$L['church']})" : '') . "\n\nEmail: {$L['email']}\nPhone: {$L['phone']}\nRole: {$L['role']}\n\n" . self::lines($L) .
+			"\n\nPipeline: " . admin_url('admin.php?page=vaep-funnel');
+		wp_mail($to, "[VAEP] $label: $name", $body, ['Content-Type: text/plain; charset=UTF-8']);
+	}
+
+	/* ---------------- Admin screen ---------------- */
+	static function menu() {
+		global $menu;
+		$parent = '';
+		foreach ((array) $menu as $m) {
+			$title = wp_strip_all_tags($m[0] ?? '');
+			if (stripos($title, 'stream sounds') !== false || stripos($title, 'remote ss') !== false) { $parent = $m[2]; break; }
+		}
+		if ($parent) add_submenu_page($parent, 'VAEP Funnel', 'VAEP Funnel', 'manage_options', 'vaep-funnel', [__CLASS__, 'page']);
+		else add_menu_page('VAEP Funnel', 'VAEP Funnel', 'manage_options', 'vaep-funnel', [__CLASS__, 'page'], 'dashicons-filter', 3);
+	}
+
+	static function page() {
+		if (!current_user_can('manage_options')) return;
+		if (isset($_POST['vaep_save']) && check_admin_referer('vaep_settings')) {
+			$o = self::opt();
+			foreach (['key_id', 'from', 'tz'] as $k) $o[$k] = sanitize_text_field(wp_unslash($_POST[$k] ?? ''));
+			if (!empty($_POST['secret'])) $o['secret'] = sanitize_text_field(wp_unslash($_POST['secret']));
+			foreach (['delay', 'start', 'end'] as $k) $o[$k] = (int) ($_POST[$k] ?? $o[$k]);
+			foreach (['msg_lead', 'msg_quote', 'msg_booked'] as $k) $o[$k] = sanitize_textarea_field(wp_unslash($_POST[$k] ?? ''));
+			$o['enabled'] = empty($_POST['enabled']) ? 0 : 1;
+			$o['emails'] = empty($_POST['emails']) ? 0 : 1;
+			$o['notify'] = sanitize_text_field(wp_unslash($_POST['notify'] ?? ''));
+			update_option(self::OPT, $o, false);
+			echo '<div class="notice notice-success"><p>Saved.</p></div>';
+		}
+		$o = self::opt();
+		$cfg = ['root' => esc_url_raw(rest_url('vaep/v1/')), 'nonce' => wp_create_nonce('wp_rest'), 'stages' => self::STAGES];
+		include __DIR__ . '/admin-page.php';
+	}
+}
+VAEP_Funnel::init();
