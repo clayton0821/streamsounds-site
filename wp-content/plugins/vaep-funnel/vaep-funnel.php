@@ -426,7 +426,6 @@ final class VAEP_Funnel {
 		if (!empty($q['upfront'])) $out[] = 'Up front: ' . $q['upfront'];
 		if (!empty($q['monthly'])) $out[] = 'Monthly: $' . number_format((int) $q['monthly']);
 		if (!empty($q['plugin_bundle']) && $q['plugin_bundle'] !== 'no') $out[] = 'Pro plugin bundle: yes';
-		if ($L['estimate_total']) $out[] = 'Estimated total for your term: $' . number_format($L['estimate_total']);
 		return implode("\n", $out);
 	}
 	static function estimate_email($L) {
