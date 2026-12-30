@@ -308,6 +308,7 @@ final class VAEP_Funnel {
 		if (!empty($b['stage']) && isset(self::STAGES[$b['stage']])) { $data['stage'] = $b['stage']; $data['stage_at'] = self::now(); $data['lost'] = 0; }
 		if (isset($b['lost'])) $data['lost'] = $b['lost'] ? 1 : 0;
 		if (isset($b['opted_out'])) $data['opted_out'] = $b['opted_out'] ? 1 : 0;
+		if (!empty($b['resend_text'])) { $data['texted_stage'] = ''; $data['text_due_at'] = self::now(); }
 		if (!empty($b['note'])) {
 			$n = json_decode($row['notes'] ?: '[]', true) ?: [];
 			$u = wp_get_current_user();
@@ -380,8 +381,8 @@ final class VAEP_Funnel {
 		return ['ok' => $ok, 'handle' => (string) ($j['message_handle'] ?? ''), 'status' => $st, 'info' => 'HTTP ' . $code . ($st ? ' ' . $st : '') . ($err ? ' · ' . $err : '') . ($j ? '' : ' ' . substr(wp_remote_retrieve_body($r), 0, 300))];
 	}
 	/* Add the lead to Sendblue contacts once (notes key sb_contact). Returns true when done or already there. */
-	static function sb_contact($L, $o) {
-		foreach ($L['notes'] as $n) if (($n['sys'] ?? '') === 'sb_contact') return true;
+	static function sb_contact($L, $o, $force = false) {
+		if (!$force) foreach ($L['notes'] as $n) if (($n['sys'] ?? '') === 'sb_contact') return true;
 		if (!$o['key_id'] || !$o['secret'] || !$L['phone']) return false;
 		$body = ['number' => self::e164($L['phone']), 'first_name' => (string) $L['first_name'], 'last_name' => (string) ($L['last_name'] ?? ''),
 			'sendblue_number' => self::e164($o['from']), 'tags' => ['VAEP', 'VAEP ' . ucfirst($L['stage'])], 'update_if_exists' => true,
@@ -397,12 +398,12 @@ final class VAEP_Funnel {
 		return $ok;
 	}
 	/* Admin: add every real lead with a phone to Sendblue contacts. */
-	static function contact_sync() {
-		$o = self::opt(); global $wpdb; $out = [];
+	static function contact_sync($r = null) {
+		$o = self::opt(); global $wpdb; $out = []; $force = $r && $r->get_param('force');
 		foreach ($wpdb->get_results('SELECT * FROM ' . self::table() . " WHERE phone<>''", ARRAY_A) ?: [] as $row) {
 			$L = self::decode($row);
 			if (self::is_test($L)) continue;
-			$ok = self::sb_contact($L, $o);
+			$ok = self::sb_contact($L, $o, (bool) $force);
 			$L2 = self::decode($wpdb->get_row($wpdb->prepare('SELECT * FROM ' . self::table() . ' WHERE id=%d', $L['id']), ARRAY_A));
 			$last = end($L2['notes']);
 			$out[] = ['id' => $L['id'], 'ok' => $ok, 'note' => $last['text'] ?? ''];
@@ -461,7 +462,7 @@ final class VAEP_Funnel {
 		$upd = ['texts' => wp_json_encode($L['texts']), 'updated_at' => self::now()];
 		if (preg_match('/^\s*(stop|unsubscribe|cancel|end|quit|stopall)\s*$/i', $text)) $upd['opted_out'] = 1;
 		$wpdb->update(self::table(), $upd, ['id' => $L['id']]);
-		if (!self::is_test($L)) self::alert_text(!empty($upd['opted_out']) ? 'VAEP: ' . self::who($L) . ' opted out of texts.' : 'VAEP: ' . self::who($L) . " replied:\n\"" . substr($text, 0, 300) . "\"\nReply from the 615 line: " . $L['phone']);
+		if (!self::is_test($L)) self::alert_text(!empty($upd['opted_out']) ? 'VAEP: ' . self::who($L) . ' opted out of texts.' : 'VAEP: ' . self::who($L) . " replied:\n\"" . substr($text, 0, 300) . "\"\nReply from your Sendblue line " . self::opt('from') . ': ' . $L['phone']);
 		return ['ok' => true];
 	}
 

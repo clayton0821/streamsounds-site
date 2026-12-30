@@ -106,6 +106,7 @@ function open(L){
  var a=h('div','acts');
  ORDER.forEach(function(s){if(s===L.stage)return;var x=h('button','button',s==='converted'?'Mark converted':'Move to '+S[s]);x.onclick=function(){act(L,{stage:s})};a.appendChild(x)});
  var pd=h('a','button',(L.stage==='lead'?'Preview':'Download')+' proposal PDF');pd.href=C.pdf.replace(/&amp;/g,'&')+'&id='+L.id;pd.target='_blank';a.appendChild(pd);
+ if(L.phone&&L.opted_out!=1){var rs=h('button','button','Resend text');rs.onclick=function(){if(confirm('Send this lead their '+S[L.stage]+' text again at the next check (within a few minutes)?'))act(L,{resend_text:1})};a.appendChild(rs)}
  var lo=h('button','button',L.lost==1?'Not lost':'Mark lost');lo.onclick=function(){act(L,{lost:L.lost==1?0:1})};a.appendChild(lo);b.appendChild(a);
  b.appendChild(h('h3',null,'Texts'));(L.texts||[]).forEach(function(t){var m=h('div','msg '+(t.dir==='in'?'in':'out'),t.text);m.title=local(t.at)+(t.info?' · '+t.info:'');b.appendChild(m)});
  if(!(L.texts||[]).length)b.appendChild(h('p',null,L.opted_out==1?'Opted out.':'No texts yet.'));
