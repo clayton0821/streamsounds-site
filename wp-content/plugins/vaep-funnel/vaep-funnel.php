@@ -383,9 +383,10 @@ final class VAEP_Funnel {
 	static function sb_contact($L, $o) {
 		foreach ($L['notes'] as $n) if (($n['sys'] ?? '') === 'sb_contact') return true;
 		if (!$o['key_id'] || !$o['secret'] || !$L['phone']) return false;
-		$body = ['phone' => self::e164($L['phone']), 'firstName' => (string) $L['first_name'], 'lastName' => (string) ($L['last_name'] ?? ''), 'companyName' => (string) ($L['church'] ?? ''),
-			'tags' => ['VAEP', 'VAEP ' . ucfirst($L['stage'])], 'sendblueNumber' => self::e164($o['from'])];
-		$r = wp_remote_post('https://api.sendblue.co/api/v2/contacts', ['timeout' => 15, 'headers' => ['sb-api-key-id' => $o['key_id'], 'sb-api-secret-key' => $o['secret'], 'Content-Type' => 'application/json'], 'body' => wp_json_encode($body)]);
+		$body = ['number' => self::e164($L['phone']), 'first_name' => (string) $L['first_name'], 'last_name' => (string) ($L['last_name'] ?? ''),
+			'sendblue_number' => self::e164($o['from']), 'tags' => ['VAEP', 'VAEP ' . ucfirst($L['stage'])], 'update_if_exists' => true,
+			'custom_variables' => array_filter(['Church' => (string) ($L['church'] ?? ''), 'Email' => (string) ($L['email'] ?? ''), 'Role' => (string) ($L['role'] ?? ''), 'Lead Source' => 'VAEP Funnel'])];
+		$r = wp_remote_post('https://api.sendblue.com/api/v2/contacts', ['timeout' => 15, 'headers' => ['sb-api-key-id' => $o['key_id'], 'sb-api-secret-key' => $o['secret'], 'Content-Type' => 'application/json'], 'body' => wp_json_encode($body)]);
 		$code = is_wp_error($r) ? 0 : wp_remote_retrieve_response_code($r);
 		$resp = is_wp_error($r) ? $r->get_error_message() : substr(wp_remote_retrieve_body($r), 0, 300);
 		$ok = ($code >= 200 && $code < 300) || ($code === 409) || stripos($resp, 'already exist') !== false;
@@ -436,6 +437,10 @@ final class VAEP_Funnel {
 		$raw = is_wp_error($list) ? $list->get_error_message() : wp_remote_retrieve_response_code($list) . ' ' . wp_remote_retrieve_body($list);
 		$jj = is_wp_error($list) ? null : json_decode(wp_remote_retrieve_body($list), true);
 		if (is_array($jj)) { array_walk_recursive($jj, function (&$v, $k) { if ($k === 'content') $v = mb_substr((string) $v, 0, 30); }); $out['sendblue_messages'] = $jj; } else $out['sendblue_messages'] = substr($raw, 0, 3000);
+		foreach (['lines' => 'https://api.sendblue.com/api/v2/lines', 'line_state' => 'https://api.sendblue.com/api/v2/lines/' . rawurlencode(self::e164($o['from'])) . '/state'] as $k => $u) {
+			$x = wp_remote_get($u, ['timeout' => 15, 'headers' => ['sb-api-key-id' => $o['key_id'], 'sb-api-secret-key' => $o['secret']]]);
+			$out[$k] = is_wp_error($x) ? $x->get_error_message() : wp_remote_retrieve_response_code($x) . ' ' . substr(wp_remote_retrieve_body($x), 0, 3000);
+		}
 		$out['leads'] = array_map(function ($r) { $L = self::decode($r); return ['id' => $L['id'], 'phone' => self::e164($L['phone']), 'texts' => array_map(function ($t) { unset($t['text']); return $t; }, $L['texts'])]; }, $rows ?: []);
 		return $out;
 	}
