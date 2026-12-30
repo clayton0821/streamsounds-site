@@ -89,8 +89,8 @@ final class VAEP_Funnel {
 			'start' => 8,
 			'end' => 21,
 			'hook_token' => wp_generate_password(24, false),
-			'msg_lead' => "Hey {first}, it's Clayton with Stream Sounds. Saw you put together a livestream estimate for {services}x a week at {length}. What did you think of the pricing? Any questions I can answer, or anything about your stream you'd want us to look at?",
-			'msg_quote' => "Hey {first}, Clayton with Stream Sounds. Got your proposal request for {church}. Before I send it over, what's the biggest thing you'd want fixed in your livestream sound right now? And did the {term} pricing land OK, or anything you want me to explain?",
+			'msg_lead' => "Hey {first}, it's Clayton with Stream Sounds. Thanks for sending us your info! We're a team of audio engineers who mix church livestreams remotely every Sunday, so your online church hears what the room hears without adding anyone to your team. Could you text me a link to one of your recent livestreams? I'd love to give it a listen and get an idea of what you're working with.",
+			'msg_quote' => "Hey {first}, it's Clayton with Stream Sounds. Thanks for putting together a proposal for {church}! We're a team of audio engineers who mix church livestreams remotely every Sunday, so your online church hears what the room hears. Could you text me a link to one of your recent livestreams? I'd love to give it a listen and get an idea of what you're working with.",
 			'msg_booked' => "Hey {first}, Clayton with Stream Sounds. Thanks for booking a call. You're set for {when}. On the call we'll listen to a recent stream with you, talk through your mixer and team, and answer any questions about price and getting started. If you can, have a link to a recent stream handy.",
 		];
 	}
