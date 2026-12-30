@@ -111,6 +111,8 @@ final class VAEP_Funnel {
 		$adm = ['permission_callback' => function () { return current_user_can('manage_options'); }];
 		register_rest_route('vaep/v1', '/leads', $adm + ['methods' => 'GET', 'callback' => [__CLASS__, 'list_leads']]);
 		register_rest_route('vaep/v1', '/leads/(?P<id>\d+)', $adm + ['methods' => 'POST', 'callback' => [__CLASS__, 'update_lead']]);
+		register_rest_route('vaep/v1', '/contactsync', $adm + ['methods' => 'POST', 'callback' => [__CLASS__, 'contact_sync']]);
+		register_rest_route('vaep/v1', '/textcheck', $adm + ['methods' => 'GET', 'callback' => [__CLASS__, 'text_check']]);
 		register_rest_route('vaep/v1', '/settings', $adm + ['methods' => 'GET, POST', 'callback' => [__CLASS__, 'settings_api']]);
 	}
 
@@ -331,9 +333,11 @@ final class VAEP_Funnel {
 			if ($L['stage'] === 'converted') { $wpdb->update(self::table(), ['texted_stage' => 'skip'], ['id' => $L['id']]); continue; }
 			$msg = self::render($o['msg_' . $L['stage']] ?? '', $L);
 			if (!$msg) continue;
+			self::sb_contact($L, $o);
+			$L = self::decode($wpdb->get_row($wpdb->prepare('SELECT * FROM ' . self::table() . ' WHERE id=%d', $L['id']), ARRAY_A));
 			$res = self::send($L['phone'], $msg, $o);
 			$texts = $L['texts'];
-			$texts[] = ['at' => self::now(), 'dir' => 'out', 'stage' => $L['stage'], 'text' => $msg, 'ok' => $res['ok'], 'info' => $res['info']];
+			$texts[] = ['at' => self::now(), 'dir' => 'out', 'stage' => $L['stage'], 'text' => $msg, 'ok' => $res['ok'], 'info' => $res['info'], 'handle' => $res['handle'] ?? '', 'status' => $res['status'] ?? ''];
 			$upd = ['texts' => wp_json_encode($texts)];
 			if ($res['ok']) $upd['texted_stage'] = $L['stage'];
 			else $upd['text_due_at'] = gmdate('Y-m-d H:i:s', time() + 15 * 60);
@@ -365,17 +369,80 @@ final class VAEP_Funnel {
 		$r = wp_remote_post('https://api.sendblue.co/api/send-message', [
 			'timeout' => 15,
 			'headers' => ['sb-api-key-id' => $o['key_id'], 'sb-api-secret-key' => $o['secret'], 'Content-Type' => 'application/json'],
-			'body' => wp_json_encode(['number' => self::e164($phone), 'from_number' => self::e164($o['from']), 'content' => $msg]),
+			'body' => wp_json_encode(['number' => self::e164($phone), 'from_number' => self::e164($o['from']), 'content' => $msg, 'status_callback' => self::hook_url()]),
 		]);
 		if (is_wp_error($r)) return ['ok' => false, 'info' => $r->get_error_message()];
 		$code = wp_remote_retrieve_response_code($r);
-		return ['ok' => $code >= 200 && $code < 300, 'info' => 'HTTP ' . $code . ' ' . substr(wp_remote_retrieve_body($r), 0, 200)];
+		$j = json_decode(wp_remote_retrieve_body($r), true) ?: [];
+		$st = strtoupper((string) ($j['status'] ?? ''));
+		$err = trim((string) ($j['error_message'] ?? '') . ' ' . (string) ($j['error_code'] ?? ''));
+		$ok = $code >= 200 && $code < 300 && !in_array($st, ['ERROR', 'FAILED', 'DECLINED'], true);
+		return ['ok' => $ok, 'handle' => (string) ($j['message_handle'] ?? ''), 'status' => $st, 'info' => 'HTTP ' . $code . ($st ? ' ' . $st : '') . ($err ? ' · ' . $err : '') . ($j ? '' : ' ' . substr(wp_remote_retrieve_body($r), 0, 300))];
+	}
+	/* Add the lead to Sendblue contacts once (notes key sb_contact). Returns true when done or already there. */
+	static function sb_contact($L, $o) {
+		foreach ($L['notes'] as $n) if (($n['sys'] ?? '') === 'sb_contact') return true;
+		if (!$o['key_id'] || !$o['secret'] || !$L['phone']) return false;
+		$body = ['phone' => self::e164($L['phone']), 'firstName' => (string) $L['first_name'], 'lastName' => (string) ($L['last_name'] ?? ''), 'companyName' => (string) ($L['church'] ?? ''),
+			'tags' => ['VAEP', 'VAEP ' . ucfirst($L['stage'])], 'sendblueNumber' => self::e164($o['from'])];
+		$r = wp_remote_post('https://api.sendblue.co/api/v2/contacts', ['timeout' => 15, 'headers' => ['sb-api-key-id' => $o['key_id'], 'sb-api-secret-key' => $o['secret'], 'Content-Type' => 'application/json'], 'body' => wp_json_encode($body)]);
+		$code = is_wp_error($r) ? 0 : wp_remote_retrieve_response_code($r);
+		$resp = is_wp_error($r) ? $r->get_error_message() : substr(wp_remote_retrieve_body($r), 0, 300);
+		$ok = ($code >= 200 && $code < 300) || ($code === 409) || stripos($resp, 'already exist') !== false;
+		global $wpdb;
+		$notes = $L['notes'];
+		$notes[] = ['at' => self::now(), 'by' => 'system', 'sys' => $ok ? 'sb_contact' : 'sb_contact_err', 'text' => ($ok ? 'Added to Sendblue contacts.' : 'Sendblue contact failed: HTTP ' . $code . ' ' . $resp)];
+		$wpdb->update(self::table(), ['notes' => wp_json_encode($notes)], ['id' => $L['id']]);
+		return $ok;
+	}
+	/* Admin: add every real lead with a phone to Sendblue contacts. */
+	static function contact_sync() {
+		$o = self::opt(); global $wpdb; $out = [];
+		foreach ($wpdb->get_results('SELECT * FROM ' . self::table() . " WHERE phone<>''", ARRAY_A) ?: [] as $row) {
+			$L = self::decode($row);
+			if (self::is_test($L)) continue;
+			$ok = self::sb_contact($L, $o);
+			$L2 = self::decode($wpdb->get_row($wpdb->prepare('SELECT * FROM ' . self::table() . ' WHERE id=%d', $L['id']), ARRAY_A));
+			$last = end($L2['notes']);
+			$out[] = ['id' => $L['id'], 'ok' => $ok, 'note' => $last['text'] ?? ''];
+		}
+		return $out;
+	}
+	static function hook_url() { return add_query_arg('t', self::opt('hook_token'), rest_url('vaep/v1/sendblue')); }
+	/* Delivery status from Sendblue: update the matching outbound text. */
+	static function status_update($b) {
+		$h = (string) ($b['message_handle'] ?? '');
+		if ($h === '') return;
+		global $wpdb;
+		$row = $wpdb->get_row($wpdb->prepare('SELECT * FROM ' . self::table() . ' WHERE texts LIKE %s LIMIT 1', '%' . $wpdb->esc_like($h) . '%'), ARRAY_A);
+		if (!$row) return;
+		$L = self::decode($row);
+		$st = strtoupper((string) ($b['status'] ?? ''));
+		$err = trim((string) ($b['error_message'] ?? '') . ' ' . (string) ($b['error_code'] ?? ''));
+		foreach ($L['texts'] as &$t) if (($t['handle'] ?? '') === $h) {
+			$t['status'] = $st; if ($err) $t['error'] = $err;
+			$t['info'] = 'Sendblue: ' . $st . ($err ? ' · ' . $err : '') . (!empty($b['service']) ? ' · ' . $b['service'] : '');
+			if (in_array($st, ['ERROR', 'FAILED', 'DECLINED'], true)) $t['ok'] = false;
+		}
+		unset($t);
+		$wpdb->update(self::table(), ['texts' => wp_json_encode($L['texts'])], ['id' => $L['id']]);
+		if (in_array($st, ['ERROR', 'FAILED', 'DECLINED'], true) && !self::is_test($L)) self::alert_text('VAEP: text to ' . self::who($L) . ' failed: ' . ($err ?: $st));
+	}
+	/* Admin: ask Sendblue for the current status of every outbound text. */
+	static function text_check() {
+		$o = self::opt(); global $wpdb; $out = [];
+		$rows = $wpdb->get_results('SELECT * FROM ' . self::table() . " WHERE texts<>'' AND texts<>'[]' ORDER BY id DESC LIMIT 30", ARRAY_A);
+		$list = wp_remote_get('https://api.sendblue.co/api/v2/messages?limit=50&is_outbound=true', ['timeout' => 15, 'headers' => ['sb-api-key-id' => $o['key_id'], 'sb-api-secret-key' => $o['secret']]]);
+		$raw = is_wp_error($list) ? $list->get_error_message() : wp_remote_retrieve_response_code($list) . ' ' . wp_remote_retrieve_body($list);
+		$out['sendblue_messages'] = substr(preg_replace('/"content":"(?:[^"\\]|\\.)*"/', '"content":"…"', $raw), 0, 12000);
+		$out['leads'] = array_map(function ($r) { $L = self::decode($r); return ['id' => $L['id'], 'phone' => self::e164($L['phone']), 'texts' => array_map(function ($t) { unset($t['text']); return $t; }, $L['texts'])]; }, $rows ?: []);
+		return $out;
 	}
 	/* Sendblue webhook: replies and STOP. Point Sendblue's "receive" webhook at /wp-json/vaep/v1/sendblue?t=<token>. */
 	static function inbound($r) {
 		if (!hash_equals((string) self::opt('hook_token'), (string) $r->get_param('t'))) return new WP_REST_Response(['ok' => false], 403);
 		$b = self::body($r);
-		if (!empty($b['is_outbound']) || (isset($b['status']) && !isset($b['content']))) return ['ok' => true];
+		if (!empty($b['is_outbound']) || (isset($b['status']) && !isset($b['content']))) { self::status_update($b); return ['ok' => true]; }
 		$from = preg_replace('/\D/', '', (string) ($b['from_number'] ?? $b['number'] ?? ''));
 		$text = substr(sanitize_textarea_field((string) ($b['content'] ?? '')), 0, 2000);
 		if (!$from || $text === '') return ['ok' => true];
