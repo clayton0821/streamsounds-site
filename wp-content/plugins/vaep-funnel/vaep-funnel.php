@@ -113,6 +113,7 @@ final class VAEP_Funnel {
 		register_rest_route('vaep/v1', '/leads/(?P<id>\d+)', $adm + ['methods' => 'POST', 'callback' => [__CLASS__, 'update_lead']]);
 		register_rest_route('vaep/v1', '/contactsync', $adm + ['methods' => 'POST', 'callback' => [__CLASS__, 'contact_sync']]);
 		register_rest_route('vaep/v1', '/sbhook', $adm + ['methods' => 'POST', 'callback' => [__CLASS__, 'sb_hook']]);
+		register_rest_route('vaep/v1', '/sbbot', $adm + ['methods' => 'POST', 'callback' => [__CLASS__, 'sb_bot']]);
 		register_rest_route('vaep/v1', '/textcheck', $adm + ['methods' => 'GET', 'callback' => [__CLASS__, 'text_check']]);
 		register_rest_route('vaep/v1', '/settings', $adm + ['methods' => 'GET, POST', 'callback' => [__CLASS__, 'settings_api']]);
 	}
@@ -436,6 +437,23 @@ final class VAEP_Funnel {
 		$a = wp_remote_post($api, ['timeout' => 15, 'headers' => $h, 'body' => wp_json_encode(['webhooks' => [['url' => $url, 'sendblue_numbers' => $nums]], 'type' => 'receive'])]);
 		$g = wp_remote_get($api, ['timeout' => 15, 'headers' => $h]);
 		$hide = function ($x) { return preg_replace('/t=[A-Za-z0-9]+/', 't=***', is_wp_error($x) ? $x->get_error_message() : wp_remote_retrieve_response_code($x) . ' ' . wp_remote_retrieve_body($x)); };
+		return ['delete' => $hide($d), 'add' => $hide($a), 'now' => $hide($g)];
+	}
+	/* Admin: let the server chatbot's receive webhook (port 8447) hear both Sendblue lines. */
+	static function sb_bot() {
+		$o = self::opt(); $url = 'https://remote.streamsounds.io:8447/sendblue/webhook';
+		$h = ['sb-api-key-id' => $o['key_id'], 'sb-api-secret-key' => $o['secret'], 'Content-Type' => 'application/json'];
+		$api = 'https://api.sendblue.com/api/account/webhooks';
+		$entry = [['url' => $url, 'sendblue_numbers' => ['+16154577001', '+15614665991']]];
+		$d = wp_remote_request($api, ['method' => 'DELETE', 'timeout' => 15, 'headers' => $h, 'body' => wp_json_encode(['webhooks' => [$url], 'type' => 'receive'])]);
+		$a = null;
+		for ($i = 0; $i < 3; $i++) {
+			$a = wp_remote_post($api, ['timeout' => 15, 'headers' => $h, 'body' => wp_json_encode(['webhooks' => $entry, 'type' => 'receive'])]);
+			if (!is_wp_error($a) && wp_remote_retrieve_response_code($a) < 300) break;
+			sleep(2);
+		}
+		$g = wp_remote_get($api, ['timeout' => 15, 'headers' => $h]);
+		$hide = function ($x) { return preg_replace('/(t|k)=[A-Za-z0-9]+/', '$1=***', is_wp_error($x) ? $x->get_error_message() : wp_remote_retrieve_response_code($x) . ' ' . wp_remote_retrieve_body($x)); };
 		return ['delete' => $hide($d), 'add' => $hide($a), 'now' => $hide($g)];
 	}
 	static function hook_url() { return add_query_arg('t', self::opt('hook_token'), rest_url('vaep/v1/sendblue')); }
