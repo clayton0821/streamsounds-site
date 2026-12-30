@@ -332,6 +332,17 @@ final class VAEP_Funnel {
 			$L = self::decode($row);
 			if (self::is_test($L)) { $wpdb->update(self::table(), ['texted_stage' => 'skip'], ['id' => $L['id']]); continue; }
 			if ($L['stage'] === 'converted') { $wpdb->update(self::table(), ['texted_stage' => 'skip'], ['id' => $L['id']]); continue; }
+			/* Same person, different form fill: never text one phone number twice, and respect an opt-out on any of their leads. */
+			$last10 = substr(preg_replace('/\D/', '', $L['phone']), -10);
+			if (strlen($last10) === 10) {
+				$dupe = $wpdb->get_row($wpdb->prepare('SELECT id, texted_stage, opted_out FROM ' . self::table() . " WHERE id<>%d AND phone LIKE %s AND (opted_out=1 OR texted_stage NOT IN ('','skip','dupe')) LIMIT 1", $L['id'], '%' . $wpdb->esc_like($last10)), ARRAY_A);
+				if ($dupe) {
+					$notes = $L['notes'];
+					$notes[] = ['at' => self::now(), 'by' => 'system', 'sys' => 'dupe_phone', 'text' => 'Not texted: this phone number ' . ($dupe['opted_out'] ? 'opted out' : 'was already texted') . ' on lead #' . $dupe['id'] . '.'];
+					$wpdb->update(self::table(), ['texted_stage' => 'dupe', 'notes' => wp_json_encode($notes)], ['id' => $L['id']]);
+					continue;
+				}
+			}
 			$msg = self::render($o['msg_' . $L['stage']] ?? '', $L);
 			if (!$msg) continue;
 			self::sb_contact($L, $o);
