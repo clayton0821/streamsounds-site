@@ -25,6 +25,7 @@ final class VAEP_Funnel {
 		add_action('rest_api_init', [__CLASS__, 'routes']);
 		add_filter('rest_post_dispatch', [__CLASS__, 'watch_booking'], 10, 3);
 		add_action('admin_menu', [__CLASS__, 'menu'], 999);
+		add_action('admin_post_vaep_pdf', [__CLASS__, 'download_pdf']);
 		add_filter('cron_schedules', function ($s) { $s['vaep_minute'] = ['interval' => 60, 'display' => 'Every minute (VAEP)']; return $s; });
 		add_action('vaep_tick', [__CLASS__, 'process_texts']);
 		add_action('init', function () { if (!wp_next_scheduled('vaep_tick')) wp_schedule_event(time() + 60, 'vaep_minute', 'vaep_tick'); });
@@ -402,7 +403,10 @@ final class VAEP_Funnel {
 		foreach ($notes as $n) if (($n['sys'] ?? '') === $sentKey) return; /* one email per stage per lead */
 		if (self::opt('emails')) {
 			$m = $stage === 'lead' ? self::estimate_email($L) : self::proposal_email($L);
-			if ($m) wp_mail($L['email'], $m[0], $m[1], ['Content-Type: text/plain; charset=UTF-8']);
+			$att = [];
+			if ($m && $stage === 'quote') { $pdf = VAEP_Proposal_PDF::file($L); if ($pdf) $att[] = $pdf; }
+			if ($m) wp_mail($L['email'], $m[0], $att ? self::proposal_email_with_pdf($L) : $m[1], ['Content-Type: text/plain; charset=UTF-8', 'Reply-To: Clayton Gregory <' . (self::opt('notify') ?: get_option('admin_email')) . '>'], $att);
+			foreach ($att as $f) { @unlink($f); @rmdir(dirname($f)); }
 		}
 		self::notify_team($stage, $row);
 		$notes[] = ['at' => self::now(), 'by' => 'system', 'sys' => $sentKey, 'text' => ($stage === 'lead' ? 'Estimate' : 'Proposal') . ' email sent to lead.'];
@@ -453,6 +457,28 @@ final class VAEP_Funnel {
 		$name = trim(($L['first_name'] ?? '') . ' ' . ($L['last_name'] ?? '')) ?: ($L['email'] ?? 'Someone');
 		return $name . (!empty($L['church']) ? " ({$L['church']})" : '');
 	}
+	static function proposal_email_with_pdf($L) {
+		$first = $L['first_name'] ?: 'there';
+		$church = $L['church'] ? ' for ' . $L['church'] : '';
+		return "Hi $first,\n\nThanks for asking for a proposal$church. It's attached as a PDF. It has everything you picked, what's included, how setup works, your first 30 days with us and your pricing:\n\n" . self::lines($L) .
+			"\n\nThe next step is a 15-minute call by phone or video. We'll listen to a recent stream with you, talk through your mixer and team, and finalize your proposal together. Pick a time here:\n" . home_url('/talk-about-your-livestream/') .
+			"\n\nJust reply to this email if you have questions.\n\nClayton\nStream Sounds";
+	}
+	/* Admin: download the proposal PDF for one lead. */
+	static function download_pdf() {
+		if (!current_user_can('manage_options')) wp_die('Not allowed', 403);
+		check_admin_referer('vaep_pdf');
+		global $wpdb;
+		$row = $wpdb->get_row($wpdb->prepare('SELECT * FROM ' . self::table() . ' WHERE id=%d', (int) ($_GET['id'] ?? 0)), ARRAY_A);
+		if (!$row) wp_die('Lead not found', 404);
+		$L = self::decode($row);
+		$f = VAEP_Proposal_PDF::file($L);
+		if (!$f) wp_die('Could not build the PDF. Check the PHP error log.');
+		nocache_headers();
+		header('Content-Type: application/pdf');
+		header('Content-Disposition: inline; filename="' . sanitize_file_name(($L['church'] ?: 'Church') . ' Live Sunday Mix Proposal') . '.pdf"');
+		readfile($f); @unlink($f); @rmdir(dirname($f)); exit;
+	}
 	static function notify_team($stage, $row) {
 		if (!$row || self::is_test($row)) return;
 		$L = self::decode($row);
@@ -501,8 +527,10 @@ final class VAEP_Funnel {
 			echo '<div class="notice notice-success"><p>Saved.</p></div>';
 		}
 		$o = self::opt();
-		$cfg = ['root' => esc_url_raw(rest_url('vaep/v1/')), 'nonce' => wp_create_nonce('wp_rest'), 'stages' => self::STAGES];
+		$cfg = ['pdf' => wp_nonce_url(admin_url('admin-post.php?action=vaep_pdf'), 'vaep_pdf'), 'root' => esc_url_raw(rest_url('vaep/v1/')), 'nonce' => wp_create_nonce('wp_rest'), 'stages' => self::STAGES];
 		include __DIR__ . '/admin-page.php';
 	}
 }
 VAEP_Funnel::init();
+require_once __DIR__ . '/proposal-pdf.php';
+
