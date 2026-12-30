@@ -449,7 +449,7 @@ final class VAEP_Funnel {
 		$raw = is_wp_error($list) ? $list->get_error_message() : wp_remote_retrieve_response_code($list) . ' ' . wp_remote_retrieve_body($list);
 		$jj = is_wp_error($list) ? null : json_decode(wp_remote_retrieve_body($list), true);
 		if (is_array($jj)) { array_walk_recursive($jj, function (&$v, $k) { if ($k === 'content') $v = mb_substr((string) $v, 0, 30); }); $out['sendblue_messages'] = $jj; } else $out['sendblue_messages'] = substr($raw, 0, 3000);
-		foreach (['lines' => 'https://api.sendblue.com/api/v2/lines', 'line_state' => 'https://api.sendblue.com/api/v2/lines/' . rawurlencode(self::e164($o['from'])) . '/state'] as $k => $u) {
+		foreach (['webhooks' => 'https://api.sendblue.com/api/account/webhooks'] as $k => $u) {
 			$x = wp_remote_get($u, ['timeout' => 15, 'headers' => ['sb-api-key-id' => $o['key_id'], 'sb-api-secret-key' => $o['secret']]]);
 			$out[$k] = is_wp_error($x) ? $x->get_error_message() : wp_remote_retrieve_response_code($x) . ' ' . substr(wp_remote_retrieve_body($x), 0, 3000);
 		}
