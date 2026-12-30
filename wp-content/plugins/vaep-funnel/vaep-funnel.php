@@ -374,7 +374,11 @@ final class VAEP_Funnel {
 			$dt->setTimezone(new DateTimeZone(self::opt('tz') ?: 'America/Chicago'));
 			$when = $dt->format('l, F j \a\t g:i A T');
 		}
-		$map = ['{first}' => $L['first_name'] ?: 'there', '{church}' => $L['church'] ?: 'your church', '{services}' => $q['services'] ?? ($e['services'] ?? ''),
+		/* Sendblue blocks a first text that has an email, link or phone number in it, so never let a form field put one there. */
+		$bad = '/@|https?:|www\.|\.(com|org|net|church|io)\b|\d{7,}/i';
+		$church = trim((string) $L['church']); if ($church === '' || preg_match($bad, $church)) $church = 'your church';
+		$first = trim((string) $L['first_name']); if ($first === '' || preg_match($bad, $first)) $first = 'there';
+		$map = ['{first}' => $first, '{church}' => $church, '{services}' => $q['services'] ?? ($e['services'] ?? ''),
 			'{length}' => $len, '{term}' => $term, '{when}' => $when ?: 'the time you picked'];
 		return trim(strtr($tpl, $map));
 	}
@@ -425,7 +429,7 @@ final class VAEP_Funnel {
 	/* Admin: point the VAEP receive webhook at the 615 line plus the current sending line. */
 	static function sb_hook() {
 		$o = self::opt(); $url = self::hook_url();
-		$nums = array_values(array_unique(['+16154577001', self::e164($o['from'])]));
+		$nums = array_values(array_unique(['+16154577001', '+15614665991', self::e164($o['from'])]));
 		$h = ['sb-api-key-id' => $o['key_id'], 'sb-api-secret-key' => $o['secret'], 'Content-Type' => 'application/json'];
 		$api = 'https://api.sendblue.com/api/account/webhooks';
 		$d = wp_remote_request($api, ['method' => 'DELETE', 'timeout' => 15, 'headers' => $h, 'body' => wp_json_encode(['webhooks' => [$url], 'type' => 'receive'])]);
