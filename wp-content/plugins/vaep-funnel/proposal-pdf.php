@@ -50,10 +50,10 @@ class VAEP_Proposal_PDF {
 			$pay[] = ['Up front', $d['upfront'] ?: ($d['paidUp'] ? self::money($d['paidUp']) : 'Nothing up front')];
 			$pay[] = ['Monthly', self::money($d['monthly']) . ' a month for ' . $d['months'] . ' months'];
 		} else {
-			$pay[] = ['Paid today', self::money($d['total']) . ' for the whole term'];
+			$pay[] = ['Paid up front', 'One payment, about ' . self::money(round($d['total'] / max(1, $d['months']))) . ' a month'];
 		}
 		if ($d['bundle'] && $d['bundle'] !== 'no') $pay[] = ['Pro plugin bundle', $d['bundle'] === 'financed' ? 'Included, spread over your term' : 'Included, paid up front'];
-		$pay[] = ['Total for your term', self::money($d['total'])];
+		$pay[] = ['Average per service', self::money(round($d['avg']))];
 
 		$rows = '';
 		foreach ([['Church', $church], ['Prepared for', $name . ($role ? ', ' . $role : '')], ['Services', $svcWord], ['Length of each service', $d['len']], ['Term', $d['termTxt']], ['Services covered', 'About ' . $d['count'] . ' services over ' . $d['weeks'] . ' weeks'], ['Average per service', self::money(round($d['avg']))]] as $r)
@@ -218,8 +218,8 @@ table { border-collapse: collapse; width: 100%; }
 
 <div class="page">
 	<div class="eyebrow">Your investment</div>
-	<h1><?php echo $e(self::money($d['total'])); ?> for your <?php echo $e($d['termTxt'] ?: 'term'); ?></h1>
-	<p class="lede"><?php echo $e($svcWord); ?><?php echo $d['len'] ? ', ' . $e($d['len']) . ' each' : ''; ?>, about <?php echo $e($d['count']); ?> services in all, at an average of <?php echo $e(self::money(round($d['avg']))); ?> per service. <?php echo $e($discount); ?></p>
+	<h1><?php echo $d['monthly'] > 0 ? $e(self::money($d['monthly'])) . ' a month' : $e(self::money(round($d['avg']))) . ' per service'; ?></h1>
+	<p class="lede"><?php echo $e($svcWord); ?><?php echo $d['len'] ? ', ' . $e($d['len']) . ' each' : ''; ?>, for <?php echo $e($d['termTxt'] ?: 'your term'); ?>, at an average of <?php echo $e(self::money(round($d['avg']))); ?> per service. <?php echo $e($discount); ?></p>
 	<table class="sum"><?php echo $payRows; ?></table>
 	<p class="note" style="margin-top:10pt">This is the price you built on our calculator. We finalize it together on our call. Want to try a different number of services, length or term? Change your answers any time at <?php echo $e(preg_replace('#^https?://#', '', $calc)); ?></p>
 
