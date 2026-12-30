@@ -112,6 +112,7 @@ final class VAEP_Funnel {
 		register_rest_route('vaep/v1', '/leads', $adm + ['methods' => 'GET', 'callback' => [__CLASS__, 'list_leads']]);
 		register_rest_route('vaep/v1', '/leads/(?P<id>\d+)', $adm + ['methods' => 'POST', 'callback' => [__CLASS__, 'update_lead']]);
 		register_rest_route('vaep/v1', '/contactsync', $adm + ['methods' => 'POST', 'callback' => [__CLASS__, 'contact_sync']]);
+		register_rest_route('vaep/v1', '/sbhook', $adm + ['methods' => 'POST', 'callback' => [__CLASS__, 'sb_hook']]);
 		register_rest_route('vaep/v1', '/textcheck', $adm + ['methods' => 'GET', 'callback' => [__CLASS__, 'text_check']]);
 		register_rest_route('vaep/v1', '/settings', $adm + ['methods' => 'GET, POST', 'callback' => [__CLASS__, 'settings_api']]);
 	}
@@ -420,6 +421,18 @@ final class VAEP_Funnel {
 			$out[] = ['id' => $L['id'], 'ok' => $ok, 'note' => $last['text'] ?? ''];
 		}
 		return $out;
+	}
+	/* Admin: point the VAEP receive webhook at the 615 line plus the current sending line. */
+	static function sb_hook() {
+		$o = self::opt(); $url = self::hook_url();
+		$nums = array_values(array_unique(['+16154577001', self::e164($o['from'])]));
+		$h = ['sb-api-key-id' => $o['key_id'], 'sb-api-secret-key' => $o['secret'], 'Content-Type' => 'application/json'];
+		$api = 'https://api.sendblue.com/api/account/webhooks';
+		$d = wp_remote_request($api, ['method' => 'DELETE', 'timeout' => 15, 'headers' => $h, 'body' => wp_json_encode(['webhooks' => [$url], 'type' => 'receive'])]);
+		$a = wp_remote_post($api, ['timeout' => 15, 'headers' => $h, 'body' => wp_json_encode(['webhooks' => [['url' => $url, 'sendblue_numbers' => $nums]], 'type' => 'receive'])]);
+		$g = wp_remote_get($api, ['timeout' => 15, 'headers' => $h]);
+		$hide = function ($x) { return preg_replace('/t=[A-Za-z0-9]+/', 't=***', is_wp_error($x) ? $x->get_error_message() : wp_remote_retrieve_response_code($x) . ' ' . wp_remote_retrieve_body($x)); };
+		return ['delete' => $hide($d), 'add' => $hide($a), 'now' => $hide($g)];
 	}
 	static function hook_url() { return add_query_arg('t', self::opt('hook_token'), rest_url('vaep/v1/sendblue')); }
 	/* Delivery status from Sendblue: update the matching outbound text. */
