@@ -434,7 +434,8 @@ final class VAEP_Funnel {
 		$rows = $wpdb->get_results('SELECT * FROM ' . self::table() . " WHERE texts<>'' AND texts<>'[]' ORDER BY id DESC LIMIT 30", ARRAY_A);
 		$list = wp_remote_get('https://api.sendblue.co/api/v2/messages?limit=50&is_outbound=true', ['timeout' => 15, 'headers' => ['sb-api-key-id' => $o['key_id'], 'sb-api-secret-key' => $o['secret']]]);
 		$raw = is_wp_error($list) ? $list->get_error_message() : wp_remote_retrieve_response_code($list) . ' ' . wp_remote_retrieve_body($list);
-		$out['sendblue_messages'] = substr(preg_replace('/"content":"(?:[^"\\]|\\.)*"/', '"content":"…"', $raw), 0, 12000);
+		$jj = is_wp_error($list) ? null : json_decode(wp_remote_retrieve_body($list), true);
+		if (is_array($jj)) { array_walk_recursive($jj, function (&$v, $k) { if ($k === 'content') $v = mb_substr((string) $v, 0, 30); }); $out['sendblue_messages'] = $jj; } else $out['sendblue_messages'] = substr($raw, 0, 3000);
 		$out['leads'] = array_map(function ($r) { $L = self::decode($r); return ['id' => $L['id'], 'phone' => self::e164($L['phone']), 'texts' => array_map(function ($t) { unset($t['text']); return $t; }, $L['texts'])]; }, $rows ?: []);
 		return $out;
 	}
