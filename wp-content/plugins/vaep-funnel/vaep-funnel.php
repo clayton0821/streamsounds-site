@@ -311,11 +311,15 @@ final class VAEP_Funnel {
 		if ($pid && get_post($pid)) {
 			$old = get_post_field('post_content', $pid);
 			if (preg_match('/id="ssp-data">(.*?)<\/script>/s', $old, $m)) { $prev = json_decode($m[1], true); if (is_array($prev)) { $prev['review'] = ['video' => $video]; $d = $prev; $content = '<!-- wp:html --><script type="application/json" id="ssp-data">' . wp_json_encode($d, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_HEX_TAG) . '</script><!-- /wp:html -->' . "\n" . '<!-- wp:block {"ref":' . self::REVIEW_TPL . '} /-->'; } }
+			kses_remove_filters();
 			wp_update_post(['ID' => $pid, 'post_content' => wp_slash($content)]);
+			kses_init_filters();
 		} else {
 			$base = sanitize_title($L['church'] ?: ($L['first_name'] . ' ' . $L['last_name'])) ?: 'church';
+			kses_remove_filters();
 			$pid = wp_insert_post(['post_type' => 'page', 'post_status' => 'publish', 'post_title' => 'Livestream review: ' . ($L['church'] ?: $L['first_name']),
 				'post_name' => 'plan-' . substr($base, 0, 60) . '-' . wp_rand(1000, 9999), 'post_content' => wp_slash($content)]);
+			kses_init_filters();
 			if (!$pid || is_wp_error($pid)) return '';
 			update_post_meta($pid, '_wp_page_template', 'elementor_canvas');
 			global $wpdb;
