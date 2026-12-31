@@ -179,7 +179,7 @@ final class VAEP_Funnel {
 		];
 		$extra = [];
 		if (isset($b['estimate_total'])) $extra['estimate_total'] = (int) $b['estimate_total'];
-		if ($stage === 'lead') $extra['estimate'] = wp_json_encode(self::clean_arr(array_intersect_key($b, array_flip(['services', 'length_blocks', 'term_months', 'estimate_total', 'mixer']))));
+		if ($stage === 'lead') $extra['estimate'] = wp_json_encode(self::clean_arr(array_intersect_key($b, array_flip(['services', 'length_blocks', 'term_months', 'estimate_total', 'mixer', 'stream']))));
 		if ($stage === 'quote') {
 			$q = self::clean_arr($b['quote'] ?? []);
 			if (!empty($b['summary'])) $q['summary'] = substr(sanitize_text_field($b['summary']), 0, 500);
@@ -554,6 +554,8 @@ final class VAEP_Funnel {
 		if ($len) $out[] = 'Length of each service: ' . $len;
 		$tm = $q['term'] ?? (!empty($e['term_months']) ? ((int) $e['term_months'] === 3 ? '90 days' : (int) $e['term_months'] . ' months') : '');
 		if ($tm) $out[] = 'Term: ' . $tm;
+		if (!empty($e['mixer'])) $out[] = 'Mixer: ' . $e['mixer'];
+		if (!empty($e['stream'])) $out[] = 'Stream to review: ' . $e['stream'];
 		if (!empty($q['upfront'])) $out[] = 'Up front: ' . $q['upfront'];
 		if (!empty($q['monthly'])) $out[] = 'Monthly: $' . number_format((int) $q['monthly']);
 		if (!empty($q['plugin_bundle']) && $q['plugin_bundle'] !== 'no') $out[] = 'Pro plugin bundle: yes';
