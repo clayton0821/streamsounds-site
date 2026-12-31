@@ -111,19 +111,42 @@ final class VAEP_Funnel {
 		register_rest_route('vaep/v1', '/rec/(?P<id>\\d+)', $pub + ['callback' => [__CLASS__, 'rec_chunk']]);
 		register_rest_route('vaep/v1', '/sendblue', $pub + ['callback' => [__CLASS__, 'inbound']]);
 		$adm = ['permission_callback' => function () { return current_user_can('manage_options'); }];
-		register_rest_route('vaep/v1', '/leads', $adm + ['methods' => 'GET', 'callback' => [__CLASS__, 'list_leads']]);
-		register_rest_route('vaep/v1', '/leads/(?P<id>\d+)', $adm + ['methods' => 'POST', 'callback' => [__CLASS__, 'update_lead']]);
+		/* Keep: the staff portal (remote.streamsounds.io:8444/vaep) and the text-to-book bot read and update leads with a key.
+		   Only the key's sha256 is stored here. Removing this breaks both. */
+		$staff = ['permission_callback' => [__CLASS__, 'staff_can']];
+		register_rest_route('vaep/v1', '/pdf/(?P<id>\d+)', $staff + ['methods' => 'GET', 'callback' => [__CLASS__, 'rest_pdf']]);
+		register_rest_route('vaep/v1', '/leads', $staff + ['methods' => 'GET', 'callback' => [__CLASS__, 'list_leads']]);
+		register_rest_route('vaep/v1', '/leads/(?P<id>\d+)', $staff + ['methods' => 'POST', 'callback' => [__CLASS__, 'update_lead']]);
 		register_rest_route('vaep/v1', '/contactsync', $adm + ['methods' => 'POST', 'callback' => [__CLASS__, 'contact_sync']]);
 		register_rest_route('vaep/v1', '/sbhook', $adm + ['methods' => 'POST', 'callback' => [__CLASS__, 'sb_hook']]);
 		register_rest_route('vaep/v1', '/sbbot', $adm + ['methods' => 'POST', 'callback' => [__CLASS__, 'sb_bot']]);
 		register_rest_route('vaep/v1', '/textcheck', $adm + ['methods' => 'GET', 'callback' => [__CLASS__, 'text_check']]);
-		register_rest_route('vaep/v1', '/settings', $adm + ['methods' => 'GET, POST', 'callback' => [__CLASS__, 'settings_api']]);
+		register_rest_route('vaep/v1', '/settings', $staff + ['methods' => 'GET, POST', 'callback' => [__CLASS__, 'settings_api']]);
+	}
+
+	static function staff_can($r) {
+		if (current_user_can('manage_options')) return true;
+		if (!hash_equals('0ec985e4e07bcc9a2bbb9a7aa671e865639c5d3490335db522d4e4972860c12a', hash('sha256', (string) $r->get_header('x-ss-key')))) return false;
+		nocache_headers();
+		return true;
+	}
+	static function rest_pdf($r) {
+		global $wpdb;
+		$row = $wpdb->get_row($wpdb->prepare('SELECT * FROM ' . self::table() . ' WHERE id=%d', (int) $r['id']), ARRAY_A);
+		if (!$row) return new WP_Error('nf', 'Not found', ['status' => 404]);
+		$f = VAEP_Proposal_PDF::file(self::decode($row));
+		if (!$f) return new WP_Error('pdf', 'Could not build the PDF', ['status' => 500]);
+		nocache_headers();
+		header('Content-Type: application/pdf');
+		readfile($f); @unlink($f); @rmdir(dirname($f)); exit;
 	}
 
 	static function settings_api($r) {
 		$o = self::opt();
+		$admin = current_user_can('manage_options'); /* the portal never sees or changes the Sendblue keys, number or webhook */
 		if ($r->get_method() === 'POST') {
 			$b = self::body($r);
+			if (!$admin) unset($b['key_id'], $b['secret'], $b['from']);
 			foreach (['key_id', 'from', 'tz', 'notify', 'alert_to'] as $k) if (isset($b[$k])) $o[$k] = sanitize_text_field((string) $b[$k]);
 			if (!empty($b['secret'])) $o['secret'] = sanitize_text_field((string) $b['secret']);
 			foreach (['delay', 'start', 'end', 'enabled', 'emails', 'alerts'] as $k) if (isset($b[$k])) $o[$k] = (int) $b[$k];
@@ -133,6 +156,7 @@ final class VAEP_Funnel {
 		$out = $o;
 		$out['secret'] = $o['secret'] === '' ? '' : 'saved';
 		unset($out['hook_token']);
+		if (!$admin) { unset($out['key_id'], $out['secret'], $out['from']); return $out; }
 		$out['webhook_url'] = add_query_arg('t', $o['hook_token'], rest_url('vaep/v1/sendblue'));
 		return $out;
 	}
@@ -437,7 +461,7 @@ final class VAEP_Funnel {
 		if (isset($b['opted_out'])) $data['opted_out'] = $b['opted_out'] ? 1 : 0;
 		if (!empty($b['resend_text'])) { $data['texted_stage'] = ''; $data['text_due_at'] = self::now(); }
 		/* Admin: send one custom text to this lead now (never to an opted-out lead). */
-		if (!empty($b['send_text'])) {
+		if (!empty($b['send_text']) && current_user_can('manage_options')) {
 			$o = self::opt();
 			if ((int) $row['opted_out']) return new WP_Error('opted_out', 'This lead opted out of texts.', ['status' => 409]);
 			if (!$o['key_id'] || !$o['secret'] || !$o['from'] || !$row['phone']) return new WP_Error('no_sms', 'Texting is not set up or the lead has no phone.', ['status' => 400]);
@@ -450,7 +474,7 @@ final class VAEP_Funnel {
 		if (!empty($b['note'])) {
 			$n = json_decode($row['notes'] ?: '[]', true) ?: [];
 			$u = wp_get_current_user();
-			$n[] = ['at' => self::now(), 'by' => $u->display_name, 'text' => substr(sanitize_textarea_field($b['note']), 0, 2000)];
+			$n[] = ['at' => self::now(), 'by' => $u->display_name ?: (substr(sanitize_text_field((string) ($b['by'] ?? '')), 0, 60) ?: 'portal'), 'text' => substr(sanitize_textarea_field($b['note']), 0, 2000)];
 			$data['notes'] = wp_json_encode($n);
 		}
 		$wpdb->update(self::table(), $data, ['id' => $id]);
