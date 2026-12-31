@@ -179,7 +179,7 @@ final class VAEP_Funnel {
 		];
 		$extra = [];
 		if (isset($b['estimate_total'])) $extra['estimate_total'] = (int) $b['estimate_total'];
-		if ($stage === 'lead') $extra['estimate'] = wp_json_encode(self::clean_arr(array_intersect_key($b, array_flip(['services', 'length_blocks', 'term_months', 'estimate_total']))));
+		if ($stage === 'lead') $extra['estimate'] = wp_json_encode(self::clean_arr(array_intersect_key($b, array_flip(['services', 'length_blocks', 'term_months', 'estimate_total', 'mixer']))));
 		if ($stage === 'quote') {
 			$q = self::clean_arr($b['quote'] ?? []);
 			if (!empty($b['summary'])) $q['summary'] = substr(sanitize_text_field($b['summary']), 0, 500);
