@@ -29,6 +29,7 @@ final class VAEP_Funnel {
 		add_action('admin_post_vaep_pdf', [__CLASS__, 'download_pdf']);
 		add_filter('cron_schedules', function ($s) { $s['vaep_minute'] = ['interval' => 60, 'display' => 'Every minute (VAEP)']; return $s; });
 		add_action('vaep_tick', [__CLASS__, 'process_texts']);
+		add_action('vaep_lead_alert', [__CLASS__, 'lead_alert_due']);
 		add_action('init', function () { if (!wp_next_scheduled('vaep_tick')) wp_schedule_event(time() + 60, 'vaep_minute', 'vaep_tick'); });
 	}
 
@@ -344,7 +345,10 @@ final class VAEP_Funnel {
 		$notes[] = ['at' => self::now(), 'by' => 'system', 'text' => 'Livestream to review: ' . $url];
 		global $wpdb;
 		$wpdb->update(self::table(), ['notes' => wp_json_encode($notes)], ['id' => $L['id']]);
-		if (!self::is_test($row)) self::alert_text("VAEP: " . self::who($L) . " sent a livestream to review\n" . $url . "\n\nDrop your screen recording here:\n" . self::rec_url($L['id']));
+		if (self::is_test($row)) return;
+		$L['notes'] = $notes;
+		if (!self::alert_sent($L)) { self::quiz_lead_alert($L); return; }
+		self::alert_text("VAEP: " . self::who($L) . " sent a livestream to review\n" . $url . "\n\nDrop your screen recording here:\n" . self::rec_url($L['id']));
 	}
 
 	static function get_by_email($email) {
@@ -695,6 +699,7 @@ final class VAEP_Funnel {
 			foreach ($att as $f) { @unlink($f); @rmdir(dirname($f)); }
 		}
 		self::notify_team($stage, $row);
+		$notes = self::decode(self::get_by_email($email))['notes'];
 		$notes[] = ['at' => self::now(), 'by' => 'system', 'sys' => $sentKey, 'text' => ($stage === 'lead' ? 'Estimate' : 'Proposal') . ' email sent to lead.'];
 		global $wpdb;
 		$wpdb->update(self::table(), ['notes' => wp_json_encode($notes)], ['id' => $L['id']]);
@@ -773,14 +778,40 @@ final class VAEP_Funnel {
 		header('Content-Disposition: inline; filename="' . sanitize_file_name(($L['church'] ?: 'Church') . ' Live Sunday Mix Proposal') . '.pdf"');
 		readfile($f); @unlink($f); @rmdir(dirname($f)); exit;
 	}
+	static function is_quiz($L) { return strpos((string) ($L['consent_page'] ?? ''), 'livestream-quiz') !== false; }
+	static function alert_sent($L) { foreach ($L['notes'] as $n) if (($n['sys'] ?? '') === 'team_alert_lead') return true; return false; }
+	/* One text to the owner for a quiz lead: who they are, their livestream link (if sent) and the recording drop-off page. */
+	static function quiz_lead_alert($L) {
+		if (self::alert_sent($L)) return false;
+		$notes = $L['notes'];
+		$notes[] = ['at' => self::now(), 'by' => 'system', 'sys' => 'team_alert_lead', 'text' => 'Lead alert texted to the team.'];
+		global $wpdb;
+		$wpdb->update(self::table(), ['notes' => wp_json_encode($notes)], ['id' => $L['id']]);
+		wp_clear_scheduled_hook('vaep_lead_alert', [(int) $L['id']]);
+		$stream = $L['estimate']['stream'] ?? '';
+		self::alert_text("VAEP: " . self::who($L) . " asked for a free livestream review\n" . ($L['phone'] ? $L['phone'] . ' · ' : '') . $L['email'] .
+			"\n\nLivestream: " . ($stream ?: 'no link yet (they chose to send it later)') .
+			"\n\nDrop your screen recording here:\n" . self::rec_url($L['id']) . "\n\n" . admin_url('admin.php?page=vaep-funnel'));
+		return true;
+	}
+	static function lead_alert_due($id) {
+		$row = self::lead_by_id($id);
+		if (!$row || self::is_test($row)) return;
+		self::quiz_lead_alert(self::decode($row));
+	}
 	static function notify_team($stage, $row) {
 		if (!$row || self::is_test($row)) return;
 		$L = self::decode($row);
 		$what = ['lead' => 'sent their info', 'quote' => 'requested a proposal', 'booked' => 'booked a call'][$stage] ?? $stage;
 		$extra = $L['estimate_total'] ? ' · $' . number_format($L['estimate_total']) . ' total' : '';
 		if ($stage === 'booked') { $when = $L['booking']['_slot'] ?? ''; if ($when) $extra = ' · ' . $when; }
-		$recl = ($stage === 'lead' && strpos((string) ($L['consent_page'] ?? ''), 'livestream-quiz') !== false) ? "\nRecording drop-off: " . self::rec_url($L['id']) : '';
-		self::alert_text("VAEP: " . self::who($L) . " $what$extra\n" . ($L['phone'] ? $L['phone'] . ' · ' : '') . $L['email'] . $recl . "\n" . admin_url('admin.php?page=vaep-funnel'));
+		if ($stage === 'lead' && self::is_quiz($L)) {
+			/* Quiz leads paste their livestream link a moment after the contact step: hold the alert so it goes out as one text with the link. */
+			if (!empty($L['estimate']['stream'])) self::quiz_lead_alert($L);
+			elseif (!wp_next_scheduled('vaep_lead_alert', [(int) $L['id']])) wp_schedule_single_event(time() + 300, 'vaep_lead_alert', [(int) $L['id']]);
+		} else {
+			self::alert_text("VAEP: " . self::who($L) . " $what$extra\n" . ($L['phone'] ? $L['phone'] . ' · ' : '') . $L['email'] . "\n" . admin_url('admin.php?page=vaep-funnel'));
+		}
 		$to = self::opt('notify') ?: get_option('admin_email');
 		if (!$to) return;
 		$label = self::STAGES[$stage] ?? $stage;
