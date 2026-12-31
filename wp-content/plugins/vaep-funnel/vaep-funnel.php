@@ -265,7 +265,42 @@ final class VAEP_Funnel {
 		$notes[] = ['at' => self::now(), 'by' => 'system', 'sys' => 'rec', 'url' => $url, 'text' => 'Review recording: ' . $url];
 		global $wpdb;
 		$wpdb->update(self::table(), ['notes' => wp_json_encode($notes)], ['id' => $L['id']]);
-		self::alert_text("VAEP: review recording saved for " . self::who($L) . "\n" . $url . "\nNext: build their livestream plan.");
+		$plan = self::make_review_plan($L, $url);
+		self::alert_text("VAEP: review plan ready for " . self::who($L) . "\n" . ($plan ?: $url) . "\n\nCheck it, then send it to them." . ($L['phone'] ? "\n" . $L['phone'] : ''));
+	}
+	const REVIEW_TPL = 34318;
+	/* Builds (or updates) the church's review plan page from the lead and the recording. */
+	static function make_review_plan($L, $video) {
+		$e = $L['estimate'];
+		$d = array_filter([
+			'first' => $L['first_name'] ?: 'there',
+			'church' => $L['church'] ?: '',
+			'console' => $e['mixer'] ?? '',
+			'date' => wp_date('M j, Y'),
+			'rep' => 'Clayton',
+			'review' => ['video' => $video],
+			'stream' => !empty($e['stream']) ? ['url' => $e['stream']] : null,
+		]);
+		$content = '<!-- wp:html --><script type="application/json" id="ssp-data">' . wp_json_encode($d, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_HEX_TAG) . '</script><!-- /wp:html -->' . "\n" . '<!-- wp:block {"ref":' . self::REVIEW_TPL . '} /-->';
+		$pid = 0;
+		foreach ($L['notes'] as $n) if (($n['sys'] ?? '') === 'plan') $pid = (int) ($n['page'] ?? 0);
+		if ($pid && get_post($pid)) {
+			$old = get_post_field('post_content', $pid);
+			if (preg_match('/id="ssp-data">(.*?)<\/script>/s', $old, $m)) { $prev = json_decode($m[1], true); if (is_array($prev)) { $prev['review'] = ['video' => $video]; $d = $prev; $content = '<!-- wp:html --><script type="application/json" id="ssp-data">' . wp_json_encode($d, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_HEX_TAG) . '</script><!-- /wp:html -->' . "\n" . '<!-- wp:block {"ref":' . self::REVIEW_TPL . '} /-->'; } }
+			wp_update_post(['ID' => $pid, 'post_content' => wp_slash($content)]);
+		} else {
+			$base = sanitize_title($L['church'] ?: ($L['first_name'] . ' ' . $L['last_name'])) ?: 'church';
+			$pid = wp_insert_post(['post_type' => 'page', 'post_status' => 'publish', 'post_title' => 'Livestream review: ' . ($L['church'] ?: $L['first_name']),
+				'post_name' => 'plan-' . substr($base, 0, 60) . '-' . wp_rand(1000, 9999), 'post_content' => wp_slash($content)]);
+			if (!$pid || is_wp_error($pid)) return '';
+			update_post_meta($pid, '_wp_page_template', 'elementor_canvas');
+			global $wpdb;
+			$row = self::lead_by_id($L['id']);
+			$notes = json_decode($row['notes'] ?: '[]', true) ?: [];
+			$notes[] = ['at' => self::now(), 'by' => 'system', 'sys' => 'plan', 'page' => $pid, 'text' => 'Review plan: ' . get_permalink($pid)];
+			$wpdb->update(self::table(), ['notes' => wp_json_encode($notes)], ['id' => $L['id']]);
+		}
+		return get_permalink($pid);
 	}
 
 	/* A quiz lead pasted a livestream link after the contact step: note it and text the team. */
