@@ -191,7 +191,24 @@ final class VAEP_Funnel {
 		$before = self::get_by_email($email);
 		$id = self::upsert($email, $f, $extra, $stage, $trk, $page);
 		self::emails($stage, $email, $before);
+		self::stream_sent($email, $before, (string) ($b['stream'] ?? ''));
 		return ['ok' => true, 'id' => $id];
+	}
+
+	/* A quiz lead pasted a livestream link after the contact step: note it and text the team. */
+	static function stream_sent($email, $before, $url) {
+		$url = esc_url_raw(substr(trim($url), 0, 500));
+		if (!$before || !$url) return;
+		$old = json_decode($before['estimate'] ?? '', true);
+		if (is_array($old) && ($old['stream'] ?? '') === $url) return;
+		$row = self::get_by_email($email);
+		if (!$row) return;
+		$L = self::decode($row);
+		$notes = $L['notes'];
+		$notes[] = ['at' => self::now(), 'by' => 'system', 'text' => 'Livestream to review: ' . $url];
+		global $wpdb;
+		$wpdb->update(self::table(), ['notes' => wp_json_encode($notes)], ['id' => $L['id']]);
+		if (!self::is_test($row)) self::alert_text("VAEP: " . self::who($L) . " sent a livestream to review\n" . $url . "\n" . admin_url('admin.php?page=vaep-funnel'));
 	}
 
 	static function get_by_email($email) {
