@@ -89,8 +89,8 @@ final class VAEP_Funnel {
 			'start' => 8,
 			'end' => 21,
 			'hook_token' => wp_generate_password(24, false),
-			'msg_lead' => "Hey {first}, it's Clayton with Stream Sounds. Thanks for sending us your info! We're a team of audio engineers who mix church livestreams remotely every Sunday, so your online church hears what the room hears without adding anyone to your team. Could you text me a link to one of your recent livestreams? I'd love to give it a listen and get an idea of what you're working with.",
-			'msg_quote' => "Hey {first}, it's Clayton with Stream Sounds. Thanks for putting together a proposal for {church}! We're a team of audio engineers who mix church livestreams remotely every Sunday, so your online church hears what the room hears. Could you text me a link to one of your recent livestreams? I'd love to give it a listen and get an idea of what you're working with.",
+			'msg_lead' => "Hey {first}, it's Clayton with Stream Sounds. Thanks for sending us your info! We're audio engineers who mix church livestreams remotely every Sunday. Could you text me a link to one of your recent livestreams? I'd love to give it a listen.",
+			'msg_quote' => "Hey {first}, it's Clayton with Stream Sounds. Thanks for putting together a proposal for {church}! We mix church livestreams remotely every Sunday. Could you text me a link to one of your recent livestreams? I'd love to give it a listen.",
 			'msg_booked' => "Hey {first}, Clayton with Stream Sounds. Thanks for booking a call. You're set for {when}. On the call we'll listen to a recent stream with you, talk through your mixer and team, and answer any questions about price and getting started. If you can, have a link to a recent stream handy.",
 		];
 	}
@@ -311,6 +311,17 @@ final class VAEP_Funnel {
 		if (isset($b['lost'])) $data['lost'] = $b['lost'] ? 1 : 0;
 		if (isset($b['opted_out'])) $data['opted_out'] = $b['opted_out'] ? 1 : 0;
 		if (!empty($b['resend_text'])) { $data['texted_stage'] = ''; $data['text_due_at'] = self::now(); }
+		/* Admin: send one custom text to this lead now (never to an opted-out lead). */
+		if (!empty($b['send_text'])) {
+			$o = self::opt();
+			if ((int) $row['opted_out']) return new WP_Error('opted_out', 'This lead opted out of texts.', ['status' => 409]);
+			if (!$o['key_id'] || !$o['secret'] || !$o['from'] || !$row['phone']) return new WP_Error('no_sms', 'Texting is not set up or the lead has no phone.', ['status' => 400]);
+			$msg = trim(sanitize_textarea_field((string) $b['send_text']));
+			$res = self::send($row['phone'], $msg, $o);
+			$texts = json_decode($row['texts'] ?: '[]', true) ?: [];
+			$texts[] = ['at' => self::now(), 'dir' => 'out', 'stage' => 'manual', 'text' => $msg, 'ok' => $res['ok'], 'info' => $res['info'], 'handle' => $res['handle'] ?? '', 'status' => $res['status'] ?? ''];
+			$data['texts'] = wp_json_encode($texts);
+		}
 		if (!empty($b['note'])) {
 			$n = json_decode($row['notes'] ?: '[]', true) ?: [];
 			$u = wp_get_current_user();
