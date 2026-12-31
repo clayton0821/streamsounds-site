@@ -23,6 +23,7 @@ final class VAEP_Funnel {
 		register_deactivation_hook(__FILE__, function () { wp_clear_scheduled_hook('vaep_tick'); });
 		add_action('plugins_loaded', [__CLASS__, 'maybe_upgrade']);
 		add_action('rest_api_init', [__CLASS__, 'routes']);
+		add_action('template_redirect', [__CLASS__, 'rec_page']);
 		add_filter('rest_post_dispatch', [__CLASS__, 'watch_booking'], 10, 3);
 		add_action('admin_menu', [__CLASS__, 'menu'], 999);
 		add_action('admin_post_vaep_pdf', [__CLASS__, 'download_pdf']);
@@ -107,6 +108,7 @@ final class VAEP_Funnel {
 		$pub = ['methods' => 'POST', 'permission_callback' => '__return_true'];
 		register_rest_route('vaep/v1', '/lead', $pub + ['callback' => function ($r) { return self::ingest($r, 'lead'); }]);
 		register_rest_route('vaep/v1', '/quote', $pub + ['callback' => function ($r) { return self::ingest($r, 'quote'); }]);
+		register_rest_route('vaep/v1', '/rec/(?P<id>\\d+)', $pub + ['callback' => [__CLASS__, 'rec_chunk']]);
 		register_rest_route('vaep/v1', '/sendblue', $pub + ['callback' => [__CLASS__, 'inbound']]);
 		$adm = ['permission_callback' => function () { return current_user_can('manage_options'); }];
 		register_rest_route('vaep/v1', '/leads', $adm + ['methods' => 'GET', 'callback' => [__CLASS__, 'list_leads']]);
@@ -195,6 +197,77 @@ final class VAEP_Funnel {
 		return ['ok' => true, 'id' => $id];
 	}
 
+	/* ---------------- Review recordings: a private drop-off page per lead ---------------- */
+	static function rec_key($id) { return substr(hash_hmac('sha256', 'vaep-rec-' . (int) $id, wp_salt('auth')), 0, 24); }
+	static function rec_url($id) { return add_query_arg(['vaep_rec' => (int) $id, 'k' => self::rec_key($id)], home_url('/')); }
+	static function rec_ok($id, $k) { return $id > 0 && is_string($k) && hash_equals(self::rec_key($id), $k); }
+	static function lead_by_id($id) {
+		global $wpdb;
+		return $wpdb->get_row($wpdb->prepare('SELECT * FROM ' . self::table() . ' WHERE id=%d', (int) $id), ARRAY_A);
+	}
+	static function rec_page() {
+		if (empty($_GET['vaep_rec'])) return;
+		$id = (int) $_GET['vaep_rec'];
+		$row = self::rec_ok($id, $_GET['k'] ?? '') ? self::lead_by_id($id) : null;
+		nocache_headers();
+		header('X-Robots-Tag: noindex, nofollow');
+		if (!$row) { status_header(404); exit('Link not found.'); }
+		$L = self::decode($row);
+		$who = esc_html(self::who($L));
+		$stream = esc_url($L['estimate']['stream'] ?? '');
+		$prev = '';
+		foreach ($L['notes'] as $n) if (($n['sys'] ?? '') === 'rec') $prev = $n['url'] ?? '';
+		$api = esc_url_raw(rest_url('vaep/v1/rec/' . $id));
+		$k = esc_attr(self::rec_key($id));
+		header('Content-Type: text/html; charset=utf-8');
+		echo '<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>Review recording</title><style>body{font-family:-apple-system,system-ui,sans-serif;background:#000;color:#f5f5f7;margin:0;padding:28px 20px}main{max-width:520px;margin:0 auto}h1{font-size:26px;margin:0 0 6px}p{color:#a1a1a6;line-height:1.5}a{color:#2997ff}.box{background:#1c1c1e;border-radius:16px;padding:18px;margin:18px 0}label.b{display:block;background:#0071e3;color:#fff;text-align:center;font-weight:600;font-size:18px;padding:17px;border-radius:999px;cursor:pointer}input[type=file]{display:none}.bar{height:10px;background:#333;border-radius:9px;overflow:hidden;margin-top:14px;display:none}.bar i{display:block;height:100%;width:0;background:#30d158;transition:width .2s}#st{margin-top:10px;font-weight:600;color:#f5f5f7}input[type=url]{width:100%;box-sizing:border-box;font-size:16px;padding:14px;border-radius:12px;border:1px solid #3a3a3c;background:#000;color:#fff;margin:6px 0 10px}button{background:#3a3a3c;color:#fff;border:0;border-radius:999px;font-size:16px;font-weight:600;padding:12px 20px}</style></head><body><main>';
+		echo '<h1>Review recording</h1><p>For <b style="color:#fff">' . $who . '</b>' . ($stream ? '<br>Their livestream: <a href="' . $stream . '" target="_blank" rel="noopener">' . esc_html($stream) . '</a>' : '') . '</p>';
+		if ($prev) echo '<p style="color:#30d158">Already uploaded: <a href="' . esc_url($prev) . '" target="_blank">view recording</a>. Uploading again replaces it.</p>';
+		echo '<div class="box"><label class="b">Choose screen recording<input type="file" id="f" accept="video/*"></label><div class="bar" id="bar"><i id="bi"></i></div><div id="st"></div></div>';
+		echo '<div class="box"><p style="margin-top:0">Or paste a link (Loom, YouTube unlisted, Dropbox):</p><input type="url" id="u" placeholder="https://"><button id="ub">Save link</button></div>';
+		echo '<script>(function(){var API=' . wp_json_encode($api) . ',K=' . wp_json_encode($k) . ',CH=4*1024*1024,st=document.getElementById("st");';
+		echo 'function send(q,body){return fetch(API+"?k="+K+"&"+q,{method:"POST",headers:{"Content-Type":"application/octet-stream"},body:body}).then(function(r){return r.json()})}';
+		echo 'document.getElementById("f").onchange=function(){var f=this.files[0];if(!f)return;var n=Math.ceil(f.size/CH),i=0;document.getElementById("bar").style.display="block";st.textContent="Uploading…";';
+		echo 'function next(){var last=i===n-1?1:0;send("n="+i+"&last="+last+"&name="+encodeURIComponent(f.name),f.slice(i*CH,(i+1)*CH)).then(function(d){if(!d.ok)throw new Error(d.error||"failed");i++;document.getElementById("bi").style.width=Math.round(i/n*100)+"%";if(i<n)next();else st.textContent="Done! Clayton has been texted."}).catch(function(e){st.textContent="Upload stopped ("+e.message+"). Choose the file again to retry."})}next()};';
+		echo 'document.getElementById("ub").onclick=function(){var u=document.getElementById("u").value.trim();if(!/^https?:\/\//.test(u)){st.textContent="Paste a full link starting with https://";return}send("link="+encodeURIComponent(u),"").then(function(d){st.textContent=d.ok?"Saved! Clayton has been texted.":"Could not save."})};';
+		echo '})();</script></main></body></html>';
+		exit;
+	}
+	static function rec_chunk($r) {
+		$id = (int) $r['id'];
+		if (!self::rec_ok($id, (string) $r->get_param('k'))) return new WP_REST_Response(['ok' => false, 'error' => 'key'], 403);
+		$row = self::lead_by_id($id);
+		if (!$row) return new WP_REST_Response(['ok' => false, 'error' => 'lead'], 404);
+		$link = esc_url_raw((string) $r->get_param('link'));
+		if ($link) { self::rec_done($row, $link); return ['ok' => true]; }
+		$name = sanitize_file_name((string) $r->get_param('name'));
+		$ext = strtolower(pathinfo($name, PATHINFO_EXTENSION));
+		if (!in_array($ext, ['mp4', 'mov', 'm4v', 'webm'], true)) return new WP_REST_Response(['ok' => false, 'error' => 'type'], 400);
+		$n = (int) $r->get_param('n');
+		$up = wp_upload_dir();
+		$dir = trailingslashit($up['basedir']) . 'vaep-rec';
+		wp_mkdir_p($dir);
+		if (!file_exists($dir . '/index.php')) @file_put_contents($dir . '/index.php', '<?php // Silence');
+		$base = $id . '-' . substr(self::rec_key($id), 0, 10) . '.' . $ext;
+		$path = $dir . '/' . $base;
+		$body = $r->get_body();
+		if ($n === 0) @unlink($path);
+		elseif (!file_exists($path)) return new WP_REST_Response(['ok' => false, 'error' => 'order'], 400);
+		if (filesize($path) + strlen($body) > 3 * 1024 * 1024 * 1024) return new WP_REST_Response(['ok' => false, 'error' => 'size'], 400);
+		file_put_contents($path, $body, FILE_APPEND | LOCK_EX);
+		clearstatcache();
+		if ($r->get_param('last')) self::rec_done($row, trailingslashit($up['baseurl']) . 'vaep-rec/' . $base);
+		return ['ok' => true];
+	}
+	static function rec_done($row, $url) {
+		$L = self::decode($row);
+		$notes = $L['notes'];
+		$notes[] = ['at' => self::now(), 'by' => 'system', 'sys' => 'rec', 'url' => $url, 'text' => 'Review recording: ' . $url];
+		global $wpdb;
+		$wpdb->update(self::table(), ['notes' => wp_json_encode($notes)], ['id' => $L['id']]);
+		self::alert_text("VAEP: review recording saved for " . self::who($L) . "\n" . $url . "\nNext: build their livestream plan.");
+	}
+
 	/* A quiz lead pasted a livestream link after the contact step: note it and text the team. */
 	static function stream_sent($email, $before, $url) {
 		$url = esc_url_raw(substr(trim($url), 0, 500));
@@ -208,7 +281,7 @@ final class VAEP_Funnel {
 		$notes[] = ['at' => self::now(), 'by' => 'system', 'text' => 'Livestream to review: ' . $url];
 		global $wpdb;
 		$wpdb->update(self::table(), ['notes' => wp_json_encode($notes)], ['id' => $L['id']]);
-		if (!self::is_test($row)) self::alert_text("VAEP: " . self::who($L) . " sent a livestream to review\n" . $url . "\n" . admin_url('admin.php?page=vaep-funnel'));
+		if (!self::is_test($row)) self::alert_text("VAEP: " . self::who($L) . " sent a livestream to review\n" . $url . "\n\nDrop your screen recording here:\n" . self::rec_url($L['id']));
 	}
 
 	static function get_by_email($email) {
@@ -315,7 +388,7 @@ final class VAEP_Funnel {
 		$since = gmdate('Y-m-d H:i:s', time() - $days * DAY_IN_SECONDS);
 		$rows = $wpdb->get_results($wpdb->prepare('SELECT * FROM ' . self::table() . ' WHERE created_at >= %s OR updated_at >= %s ORDER BY updated_at DESC LIMIT 2000', $since, $since), ARRAY_A);
 		$rows = array_values(array_filter($rows ?: [], function ($L) { return !self::is_test($L); }));
-		return array_map([__CLASS__, 'decode'], $rows);
+		return array_map(function ($L) { $L = self::decode($L); $L['rec_url'] = self::rec_url($L['id']); return $L; }, $rows);
 	}
 	static function update_lead($r) {
 		global $wpdb;
@@ -373,7 +446,9 @@ final class VAEP_Funnel {
 					continue;
 				}
 			}
-			$msg = self::render($o['msg_' . $L['stage']] ?? '', $L);
+			$tpl = $o['msg_' . $L['stage']] ?? '';
+			if ($L['stage'] === 'lead' && !empty($L['estimate']['stream'])) $tpl = "Hey {first}, it's Clayton with Stream Sounds. Thanks for sending your livestream! I'll give it a listen and put together your personal livestream plan. I'll text you as soon as it's ready.";
+			$msg = self::render($tpl, $L);
 			if (!$msg) continue;
 			self::sb_contact($L, $o);
 			$L = self::decode($wpdb->get_row($wpdb->prepare('SELECT * FROM ' . self::table() . ' WHERE id=%d', $L['id']), ARRAY_A));
@@ -580,6 +655,13 @@ final class VAEP_Funnel {
 	}
 	static function estimate_email($L) {
 		$first = $L['first_name'] ?: 'there';
+		if (strpos((string) ($L['consent_page'] ?? ''), 'livestream-quiz') !== false) {
+			$got = !empty($L['estimate']['stream']);
+			$body = "Hi $first,\n\nThanks for asking for a free livestream review" . ($L['church'] ? ' for ' . $L['church'] : '') . ".\n\n" .
+				($got ? "I've got your livestream link. " : "Just reply to this email or our text with a link to one of your recent livestreams. ") .
+				"I'll personally watch it and send you your livestream plan: a screen recording of me going through your stream, what's wrong, what to fix, and how our service would work for your church.\n\nI'll text and email you as soon as it's ready.\n\nClayton\nStream Sounds";
+			return ['Your free livestream review', $body];
+		}
 		$body = "Hi $first,\n\nHere's the livestream mixing estimate you just built with Stream Sounds:\n\n" . self::lines($L) .
 			"\n\nYou can change your answers and see the price update any time here:\n" . home_url('/livestream-mix-cost-calculator/') .
 			"\n\nWhen you're ready, book a quick call and we'll listen to a recent stream with you and answer any questions:\n" . home_url('/talk-about-your-livestream/') .
@@ -631,10 +713,11 @@ final class VAEP_Funnel {
 	static function notify_team($stage, $row) {
 		if (!$row || self::is_test($row)) return;
 		$L = self::decode($row);
-		$what = ['lead' => 'saved an estimate', 'quote' => 'requested a proposal', 'booked' => 'booked a call'][$stage] ?? $stage;
+		$what = ['lead' => 'sent their info', 'quote' => 'requested a proposal', 'booked' => 'booked a call'][$stage] ?? $stage;
 		$extra = $L['estimate_total'] ? ' · $' . number_format($L['estimate_total']) . ' total' : '';
 		if ($stage === 'booked') { $when = $L['booking']['_slot'] ?? ''; if ($when) $extra = ' · ' . $when; }
-		self::alert_text("VAEP: " . self::who($L) . " $what$extra\n" . ($L['phone'] ? $L['phone'] . ' · ' : '') . $L['email'] . "\n" . admin_url('admin.php?page=vaep-funnel'));
+		$recl = ($stage === 'lead' && strpos((string) ($L['consent_page'] ?? ''), 'livestream-quiz') !== false) ? "\nRecording drop-off: " . self::rec_url($L['id']) : '';
+		self::alert_text("VAEP: " . self::who($L) . " $what$extra\n" . ($L['phone'] ? $L['phone'] . ' · ' : '') . $L['email'] . $recl . "\n" . admin_url('admin.php?page=vaep-funnel'));
 		$to = self::opt('notify') ?: get_option('admin_email');
 		if (!$to) return;
 		$label = self::STAGES[$stage] ?? $stage;
