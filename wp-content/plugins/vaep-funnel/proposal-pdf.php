@@ -75,7 +75,7 @@ class VAEP_Proposal_PDF {
 		foreach ($included as $i => $x) $inc .= ($i % 2 === 0 ? '<tr>' : '') . '<td class="inc"><div class="it">' . $e($x[0]) . '</div><div class="id">' . $e($x[1]) . '</div></td>' . ($i % 2 === 1 ? '</tr>' : '');
 
 		$steps = [
-			['Step 1', 'Quick call', '15 minutes by phone or video. We listen to a recent stream with you, talk through your mixer and team, and finalize this proposal together.'],
+			['Step 1', 'Quick call', '15 minutes by phone. We listen to a recent stream with you, talk through your mixer and team, and finalize this proposal together.'],
 			['Step 2', 'Remote install', 'We connect your mixer to a computer at your sound booth and set everything up with you remotely. It can start within 24 hours.'],
 			['Step 3', 'Your first Sunday', 'We record your first service in multitrack, so we can hear every mic and instrument on its own.'],
 			['Step 4', 'Your custom mix', 'Our techs build your mix, Clayton finishes it, and you approve it. Most churches have a mix they love in about two weeks.'],
@@ -234,7 +234,7 @@ table { border-collapse: collapse; width: 100%; }
 	<p class="lede">On our call we&rsquo;ll listen to a recent stream with you, talk through your mixer and your team, answer your questions and finalize this proposal together. There&rsquo;s no obligation.</p>
 	<div class="cta">
 		<h2>Book your call</h2>
-		<p>Pick a time that works for you, by phone or video.</p>
+		<p>Pick a time that works for you. We&rsquo;ll talk by phone.</p>
 		<a href="<?php echo $e($book); ?>"><?php echo $e(preg_replace('#^https?://#', '', $book)); ?></a>
 	</div>
 	<h2>Questions before then?</h2>

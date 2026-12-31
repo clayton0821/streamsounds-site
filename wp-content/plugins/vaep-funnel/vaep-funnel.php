@@ -735,7 +735,7 @@ final class VAEP_Funnel {
 		$first = $L['first_name'] ?: 'there';
 		$church = $L['church'] ? ' for ' . $L['church'] : '';
 		$body = "Hi $first,\n\nThanks for asking for a proposal$church. Here's what you put together:\n\n" . self::lines($L) .
-			"\n\nThe next step is a 15-minute call by phone or video. We'll listen to a recent stream with you, talk through your mixer and team, and finalize your proposal together. Pick a time here:\n" . home_url('/talk-about-your-livestream/') .
+			"\n\nThe next step is a 15-minute phone call. We'll listen to a recent stream with you, talk through your mixer and team, and finalize your proposal together. Pick a time here:\n" . home_url('/talk-about-your-livestream/') .
 			"\n\nJust reply to this email if you have questions.\n\nClayton\nStream Sounds";
 		return ['Your Live Sunday Mix proposal', $body];
 	}
@@ -755,7 +755,7 @@ final class VAEP_Funnel {
 		$first = $L['first_name'] ?: 'there';
 		$church = $L['church'] ? ' for ' . $L['church'] : '';
 		return "Hi $first,\n\nThanks for asking for a proposal$church. It's attached as a PDF. It has everything you picked, what's included, how setup works, your first 30 days with us and your pricing:\n\n" . self::lines($L) .
-			"\n\nThe next step is a 15-minute call by phone or video. We'll listen to a recent stream with you, talk through your mixer and team, and finalize your proposal together. Pick a time here:\n" . home_url('/talk-about-your-livestream/') .
+			"\n\nThe next step is a 15-minute phone call. We'll listen to a recent stream with you, talk through your mixer and team, and finalize your proposal together. Pick a time here:\n" . home_url('/talk-about-your-livestream/') .
 			"\n\nJust reply to this email if you have questions.\n\nClayton\nStream Sounds";
 	}
 	/* Admin: download the proposal PDF for one lead. */
