@@ -790,7 +790,7 @@ final class VAEP_Funnel {
 		wp_clear_scheduled_hook('vaep_lead_alert', [(int) $L['id']]);
 		$stream = $L['estimate']['stream'] ?? '';
 		self::alert_text("VAEP: " . self::who($L) . " asked for a free livestream review\n" . ($L['phone'] ? $L['phone'] . ' · ' : '') . $L['email'] .
-			"\n\nLivestream: " . ($stream ?: 'no link yet (they chose to send it later)') .
+			"\n\nLivestream: " . ($stream ?: 'no link yet (they left before sending it)') .
 			"\n\nDrop your screen recording here:\n" . self::rec_url($L['id']) . "\n\n" . admin_url('admin.php?page=vaep-funnel'));
 		return true;
 	}
