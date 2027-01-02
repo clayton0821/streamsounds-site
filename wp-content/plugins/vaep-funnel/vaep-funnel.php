@@ -121,6 +121,7 @@ final class VAEP_Funnel {
 		register_rest_route('vaep/v1', '/contactsync', $adm + ['methods' => 'POST', 'callback' => [__CLASS__, 'contact_sync']]);
 		register_rest_route('vaep/v1', '/sbhook', $adm + ['methods' => 'POST', 'callback' => [__CLASS__, 'sb_hook']]);
 		register_rest_route('vaep/v1', '/sbbot', $adm + ['methods' => 'POST', 'callback' => [__CLASS__, 'sb_bot']]);
+		register_rest_route('vaep/v1', '/adnames', $adm + ['methods' => 'GET, POST', 'callback' => [__CLASS__, 'adnames']]);
 		register_rest_route('vaep/v1', '/textcheck', $adm + ['methods' => 'GET', 'callback' => [__CLASS__, 'text_check']]);
 		register_rest_route('vaep/v1', '/settings', $staff + ['methods' => 'GET, POST', 'callback' => [__CLASS__, 'settings_api']]);
 	}
@@ -417,7 +418,9 @@ final class VAEP_Funnel {
 		$booking = array_intersect_key($flat, array_flip(array_filter(array_keys($flat), function ($k) { return !preg_match('/token|nonce|secret|password/i', $k); })));
 		$booking['_when_utc'] = self::now();
 		foreach (['start', 'slot', 'time', 'when', 'iso'] as $n) if ($v = $pick([$n])) { $booking['_slot'] = $v; break; }
-		self::upsert($email, array_map('sanitize_text_field', $f), ['booking' => wp_json_encode(self::clean_arr($booking))], 'booked');
+		$trk = [];
+		foreach ($flat as $k => $v) if (strpos($k, 'tracking_') === 0 && preg_match('/^tracking_(utm_[a-z]+|fbclid)$/', $k, $m)) $trk[$m[1]] = sanitize_text_field($v);
+		self::upsert($email, array_map('sanitize_text_field', $f), ['booking' => wp_json_encode(self::clean_arr($booking))], 'booked', $trk);
 		self::notify_team('booked', self::get_by_email($email));
 		return $res;
 	}
@@ -760,6 +763,36 @@ final class VAEP_Funnel {
 		return ['Your Live Sunday Mix proposal', $body];
 	}
 	/* Text alerts to the owner's phone(s), sent from the Sendblue line at any hour. */
+	/* Which ad a lead came from: Campaign > Ad set > Ad, using the names saved by /adnames, else the raw link tags. */
+	static function ad_line($L) {
+		$t = is_array($L['tracking'] ?? null) ? $L['tracking'] : [];
+		if (empty($t['utm_content']) && empty($t['utm_term']) && empty($t['utm_campaign'])) return '';
+		$map = get_option('vaep_adnames', []);
+		$set = $map['sets'][$t['utm_term'] ?? ''] ?? [];
+		$parts = array_filter([
+			$set['c'] ?? ($t['utm_campaign'] ?? ''),
+			$set['n'] ?? ($t['utm_term'] ?? ''),
+			$map['ads'][$t['utm_content'] ?? ''] ?? ($t['utm_content'] ?? ''),
+		]);
+		return $parts ? 'Ad: ' . implode(' > ', $parts) : '';
+	}
+	static function when_text($slot) {
+		if (!$slot) return '';
+		try { $d = new DateTime($slot); $d->setTimezone(new DateTimeZone(self::opt('tz') ?: 'America/Chicago')); return $d->format('D M j, g:i A T'); } catch (Exception $e) { return $slot; }
+	}
+	static function adnames($r) {
+		$b = self::body($r);
+		$clean = function ($a) { $o = []; foreach ((array) $a as $k => $v) { $k = sanitize_text_field((string) $k); if ($k === '') continue; $o[$k] = is_array($v) ? array_map(function ($x) { return sanitize_text_field((string) $x); }, $v) : sanitize_text_field((string) $v); } return $o; };
+		if (isset($b['sets']) || isset($b['ads'])) {
+			$cur = get_option('vaep_adnames', ['sets' => [], 'ads' => []]);
+			$cur['sets'] = array_merge($cur['sets'] ?? [], $clean($b['sets'] ?? []));
+			$cur['ads'] = array_merge($cur['ads'] ?? [], $clean($b['ads'] ?? []));
+			$cur['at'] = self::now();
+			update_option('vaep_adnames', $cur, false);
+		}
+		$cur = get_option('vaep_adnames', []);
+		return ['sets' => count($cur['sets'] ?? []), 'ads' => count($cur['ads'] ?? []), 'at' => $cur['at'] ?? ''];
+	}
 	static function alert_text($msg) {
 		$o = self::opt();
 		if (empty($o['alerts']) || !$o['alert_to'] || !$o['key_id'] || !$o['secret'] || !$o['from']) return;
@@ -819,13 +852,14 @@ final class VAEP_Funnel {
 		$L = self::decode($row);
 		$what = ['lead' => 'sent their info', 'quote' => 'requested a proposal', 'booked' => 'booked a call'][$stage] ?? $stage;
 		$extra = $L['estimate_total'] ? ' · $' . number_format($L['estimate_total']) . ' total' : '';
-		if ($stage === 'booked') { $when = $L['booking']['_slot'] ?? ''; if ($when) $extra = ' · ' . $when; }
+		if ($stage === 'booked') { $when = self::when_text($L['booking']['_slot'] ?? ''); $extra = $when ? ' · ' . $when : ''; }
 		if ($stage === 'lead' && self::is_quiz($L)) {
 			/* Quiz leads paste their livestream link a moment after the contact step: hold the alert so it goes out as one text with the link. */
 			if (!empty($L['estimate']['stream'])) self::quiz_lead_alert($L);
 			elseif (!wp_next_scheduled('vaep_lead_alert', [(int) $L['id']])) wp_schedule_single_event(time() + 300, 'vaep_lead_alert', [(int) $L['id']]);
 		} else {
-			self::alert_text("VAEP: " . self::who($L) . " $what$extra\n" . ($L['phone'] ? $L['phone'] . ' · ' : '') . $L['email'] . "\n" . admin_url('admin.php?page=vaep-funnel'));
+			$ad = $stage === 'booked' ? self::ad_line($L) : '';
+			self::alert_text("VAEP: " . self::who($L) . " $what$extra\n" . ($ad ? $ad . "\n" : '') . ($L['phone'] ? $L['phone'] . ' · ' : '') . $L['email'] . "\n" . admin_url('admin.php?page=vaep-funnel'));
 		}
 		$to = self::opt('notify') ?: get_option('admin_email');
 		if (!$to) return;
