@@ -328,18 +328,26 @@ final class VAEP_Funnel {
 		$wpdb->update(self::table(), ['notes' => wp_json_encode($notes)], ['id' => $L['id']]);
 		$plan = self::make_review_plan($L, $url);
 		$sent = $plan ? self::send_plan((int) $L['id'], $plan) : 'no plan page';
-		self::alert_text("VAEP: review plan ready for " . self::who($L) . "\n" . ($plan ?: $url) . "\n\n" . ($sent === 'sent' ? 'Texted to them.' : ($sent === 'later' ? 'Texting them at ' . (int) self::opt('start') . ' AM (quiet hours).' : 'Not texted: ' . $sent . '.')) . ($L['phone'] ? "\n" . $L['phone'] : ''));
+		self::alert_text("VAEP: review plan ready for " . self::who($L) . "\n" . ($plan ?: $url) . "\n\n" . ($sent === 'sent' ? 'Emailed and texted the link to them.' : ($sent === 'asked' ? 'Emailed them the link. Texted that it is ready (Sendblue blocks links until they reply); the link texts automatically when they reply.' : ($sent === 'later' ? 'Emailed them the link. Texting at ' . (int) self::opt('start') . ' AM (quiet hours).' : 'Text: ' . $sent . '.'))) . ($L['phone'] ? "\n" . $L['phone'] : ''));
 	}
-	/* Texts the church its review plan link, once per lead. Outside texting hours it waits for the next start hour. */
+	/* Sends the church its review plan, once per lead: the link by email, and by text. Sendblue blocks links
+	   until the person has replied, so a lead who never replied gets "want the link?" and the link follows their reply. */
 	static function send_plan($id, $plan) {
 		global $wpdb;
 		$row = self::lead_by_id($id);
 		if (!$row) return 'lead not found';
 		$L = self::decode($row);
-		foreach ($L['texts'] as $t) if (($t['stage'] ?? '') === 'plan' && !empty($t['ok'])) return 'already sent';
-		if ((int) $row['opted_out']) return 'opted out';
+		self::email_plan($L, $plan);
+		$replied = false; $asked = false;
+		foreach ($L['texts'] as $t) {
+			if (($t['stage'] ?? '') === 'plan' && !empty($t['ok'])) return 'already sent';
+			if (($t['stage'] ?? '') === 'plan_ask' && !empty($t['ok'])) $asked = true;
+			if (($t['dir'] ?? '') === 'in') $replied = true;
+		}
+		if ((int) $row['opted_out']) return 'opted out (emailed)';
+		if (!$replied && $asked) return 'asked, waiting for reply (emailed)';
 		$o = self::opt();
-		if (!$o['key_id'] || !$o['secret'] || !$o['from'] || !$row['phone']) return 'no phone or texting off';
+		if (!$o['key_id'] || !$o['secret'] || !$o['from'] || !$row['phone']) return 'no phone or texting off (emailed)';
 		$tz = new DateTimeZone($o['tz'] ?: 'America/Chicago');
 		$now = new DateTime('now', $tz);
 		$h = (int) $now->format('G');
@@ -350,15 +358,37 @@ final class VAEP_Funnel {
 			if (!wp_next_scheduled('vaep_send_plan', [$id, $plan])) wp_schedule_single_event($at->getTimestamp(), 'vaep_send_plan', [$id, $plan]);
 			return 'later';
 		}
-		$msg = "Hey " . ($L['first_name'] ?: 'there') . ", it's Clayton with Stream Sounds. Your livestream review is ready! I listened to " . ($L['church'] ? $L['church'] . "'s" : 'your') . " stream and recorded a short video on what I heard and how we'd fix it: " . $plan;
-		$res = self::send($row['phone'], $msg, $o);
-		$texts = $L['texts'];
-		$texts[] = ['at' => self::now(), 'dir' => 'out', 'stage' => 'plan', 'text' => $msg, 'ok' => $res['ok'], 'info' => $res['info'], 'handle' => $res['handle'] ?? '', 'status' => $res['status'] ?? ''];
-		$wpdb->update(self::table(), ['texts' => wp_json_encode($texts), 'updated_at' => self::now()], ['id' => $id]);
-		return $res['ok'] ? 'sent' : ('send failed: ' . $res['info']);
+		$first = $L['first_name'] ?: 'there';
+		$whose = $L['church'] ? $L['church'] . "'s" : 'your';
+		$link = "Hey $first, it's Clayton with Stream Sounds. Your livestream review is ready! I listened to $whose stream and recorded a short video on what I heard and how we'd fix it: " . $plan;
+		$ask = "Hey $first, it's Clayton with Stream Sounds. Your livestream review is ready! I listened to $whose stream and recorded a short video on what I heard and how we'd fix it. I also emailed it to you. Want me to text you the link?";
+		$out = function ($msg, $stage) use (&$L, $row, $o, $id, $wpdb) {
+			$res = self::send($row['phone'], $msg, $o);
+			$L['texts'][] = ['at' => self::now(), 'dir' => 'out', 'stage' => $stage, 'text' => $msg, 'ok' => $res['ok'], 'info' => $res['info'], 'handle' => $res['handle'] ?? '', 'status' => $res['status'] ?? ''];
+			$wpdb->update(self::table(), ['texts' => wp_json_encode($L['texts']), 'updated_at' => self::now()], ['id' => $id]);
+			return $res;
+		};
+		if ($replied) {
+			$res = $out($link, 'plan');
+			if ($res['ok']) return 'sent';
+			if (strpos((string) $res['info'], 'PRE_REPLY') === false) return 'send failed: ' . $res['info'];
+		}
+		$res = $out($ask, 'plan_ask');
+		return $res['ok'] ? 'asked' : ('send failed: ' . $res['info']);
 	}
-	const REVIEW_TPL = 34318;
-	/* Builds (or updates) the church's review plan page from the lead and the recording. */
+	static function email_plan($L, $plan) {
+		foreach ($L['notes'] as $n) if (($n['sys'] ?? '') === 'emailed_plan') return;
+		if (!is_email($L['email'] ?? '')) return;
+		$first = $L['first_name'] ?: 'there';
+		$body = "Hi $first,\n\nI watched " . ($L['church'] ? $L['church'] . "'s" : 'your') . " livestream and recorded a short video review for you: what I heard, what's holding the mix back, and how we'd fix it.\n\nWatch it here:\n$plan\n\nAny questions, just reply to this email or text me.\n\nClayton Gregory\nStream Sounds";
+		$ok = wp_mail($L['email'], 'Your livestream review is ready', $body, ['Content-Type: text/plain; charset=UTF-8', 'Reply-To: Clayton Gregory <' . (self::opt('notify') ?: get_option('admin_email')) . '>']);
+		if (!$ok) return;
+		global $wpdb;
+		$row = self::lead_by_id($L['id']);
+		$notes = json_decode($row['notes'] ?: '[]', true) ?: [];
+		$notes[] = ['at' => self::now(), 'by' => 'system', 'sys' => 'emailed_plan', 'text' => 'Review plan emailed to lead.'];
+		$wpdb->update(self::table(), ['notes' => wp_json_encode($notes)], ['id' => $L['id']]);
+	}
 	static function make_review_plan($L, $video) {
 		$e = $L['estimate'];
 		$d = array_filter([
@@ -766,6 +796,12 @@ final class VAEP_Funnel {
 		$upd = ['texts' => wp_json_encode($L['texts']), 'updated_at' => self::now()];
 		if (preg_match('/^\s*(stop|unsubscribe|cancel|end|quit|stopall)\s*$/i', $text)) $upd['opted_out'] = 1;
 		$wpdb->update(self::table(), $upd, ['id' => $L['id']]);
+		if (empty($upd['opted_out'])) {
+			$asked = false; $sent = false; $pid = 0;
+			foreach ($L['texts'] as $t) { if (($t['stage'] ?? '') === 'plan_ask' && !empty($t['ok'])) $asked = true; if (($t['stage'] ?? '') === 'plan' && !empty($t['ok'])) $sent = true; }
+			foreach ($L['notes'] as $n) if (($n['sys'] ?? '') === 'plan') $pid = (int) ($n['page'] ?? 0);
+			if ($asked && !$sent && $pid) self::send_plan((int) $L['id'], get_permalink($pid));
+		}
 		if (!self::is_test($L)) self::alert_text(!empty($upd['opted_out']) ? 'VAEP: ' . self::who($L) . ' opted out of texts.' : 'VAEP: ' . self::who($L) . " replied:\n\"" . substr($text, 0, 300) . "\"\nReply from your Sendblue line " . self::opt('from') . ': ' . $L['phone']);
 		return ['ok' => true];
 	}
