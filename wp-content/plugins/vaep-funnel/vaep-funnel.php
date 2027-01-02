@@ -22,6 +22,7 @@ final class VAEP_Funnel {
 		register_activation_hook(__FILE__, [__CLASS__, 'install']);
 		register_deactivation_hook(__FILE__, function () { wp_clear_scheduled_hook('vaep_tick'); });
 		add_action('plugins_loaded', [__CLASS__, 'maybe_upgrade']);
+		add_action('vaep_send_plan', function ($id, $plan) { self::send_plan((int) $id, $plan); }, 10, 2);
 		add_action('rest_api_init', [__CLASS__, 'routes']);
 		add_action('template_redirect', [__CLASS__, 'rec_page']);
 		add_filter('rest_post_dispatch', [__CLASS__, 'watch_booking'], 10, 3);
@@ -253,8 +254,10 @@ final class VAEP_Funnel {
 		echo '<div class="box"><p style="margin-top:0">Or paste a link (Loom, YouTube unlisted, Dropbox):</p><input type="url" id="u" placeholder="https://"><button id="ub">Save link</button></div>';
 		echo '<script>(function(){var API=' . wp_json_encode($api) . ',K=' . wp_json_encode($k) . ',CH=4*1024*1024,st=document.getElementById("st");';
 		echo 'function send(q,body){return fetch(API+"?k="+K+"&"+q,{method:"POST",headers:{"Content-Type":"application/octet-stream"},body:body}).then(function(r){return r.json()})}';
-		echo 'document.getElementById("f").onchange=function(){var f=this.files[0];if(!f)return;var n=Math.ceil(f.size/CH),i=0;document.getElementById("bar").style.display="block";st.textContent="Uploading…";';
-		echo 'function next(){var last=i===n-1?1:0;send("n="+i+"&last="+last+"&name="+encodeURIComponent(f.name),f.slice(i*CH,(i+1)*CH)).then(function(d){if(!d.ok)throw new Error(d.error||"failed");i++;document.getElementById("bi").style.width=Math.round(i/n*100)+"%";if(i<n)next();else st.textContent="Done! Clayton has been texted."}).catch(function(e){st.textContent="Upload stopped ("+e.message+"). Choose the file again to retry."})}next()};';
+		echo 'document.getElementById("f").onchange=function(){var f=this.files[0];if(!f)return;var n=Math.ceil(f.size/CH),i=0;document.getElementById("bar").style.display="block";st.textContent="Making thumbnail…";';
+		echo self::thumb_js() . 'var TT=' . wp_json_encode($L['church'] ?: $L['first_name']) . ';';
+		echo 'vaepThumb(f,TT).then(function(b){return b?send("poster=1",b):null}).catch(function(){}).then(function(){st.textContent="Uploading…";next()});';
+		echo 'function next(){var last=i===n-1?1:0;send("n="+i+"&last="+last+"&name="+encodeURIComponent(f.name),f.slice(i*CH,(i+1)*CH)).then(function(d){if(!d.ok)throw new Error(d.error||"failed");i++;document.getElementById("bi").style.width=Math.round(i/n*100)+"%";if(i<n)next();else st.textContent="Done! Clayton has been texted."}).catch(function(e){st.textContent="Upload stopped ("+e.message+"). Choose the file again to retry."})}};';
 		echo 'document.getElementById("ub").onclick=function(){var u=document.getElementById("u").value.trim();if(!/^https?:\/\//.test(u)){st.textContent="Paste a full link starting with https://";return}send("link="+encodeURIComponent(u),"").then(function(d){st.textContent=d.ok?"Saved! Clayton has been texted.":"Could not save."})};';
 		echo '})();</script></main></body></html>';
 		exit;
@@ -264,6 +267,7 @@ final class VAEP_Funnel {
 		if (!self::rec_ok($id, (string) $r->get_param('k'))) return new WP_REST_Response(['ok' => false, 'error' => 'key'], 403);
 		$row = self::lead_by_id($id);
 		if (!$row) return new WP_REST_Response(['ok' => false, 'error' => 'lead'], 404);
+		if ($r->get_param('poster')) return self::rec_poster($row, $r->get_body());
 		$link = esc_url_raw((string) $r->get_param('link'));
 		if ($link) { self::rec_done($row, $link); return ['ok' => true]; }
 		$name = sanitize_file_name((string) $r->get_param('name'));
@@ -285,6 +289,37 @@ final class VAEP_Funnel {
 		if ($r->get_param('last')) self::rec_done($row, trailingslashit($up['baseurl']) . 'vaep-rec/' . $base);
 		return ['ok' => true];
 	}
+	/* Thumbnail (JPEG) for the review video, made in the uploader's browser. Saved next to the recording. */
+	static function rec_poster($row, $body) {
+		if (strlen($body) < 2000 || strlen($body) > 3 * 1024 * 1024 || substr($body, 0, 3) !== "\xFF\xD8\xFF") return new WP_REST_Response(['ok' => false, 'error' => 'image'], 400);
+		$id = (int) $row['id'];
+		$up = wp_upload_dir();
+		$dir = trailingslashit($up['basedir']) . 'vaep-rec';
+		wp_mkdir_p($dir);
+		$base = $id . '-' . substr(self::rec_key($id), 0, 10) . '-' . time() . '.jpg';
+		foreach ((array) glob($dir . '/' . $id . '-' . substr(self::rec_key($id), 0, 10) . '-*.jpg') as $old) @unlink($old);
+		file_put_contents($dir . '/' . $base, $body, LOCK_EX);
+		$url = trailingslashit($up['baseurl']) . 'vaep-rec/' . $base;
+		update_option('vaep_poster_' . $id, $url, false);
+		$L = self::decode($row);
+		foreach ($L['notes'] as $n) if (($n['sys'] ?? '') === 'plan' && !empty($n['page'])) self::set_plan_poster((int) $n['page'], $url);
+		return ['ok' => true, 'url' => $url];
+	}
+	static function set_plan_poster($pid, $url) {
+		$old = get_post_field('post_content', $pid);
+		if (!$old || !preg_match('/id="ssp-data">(.*?)<\/script>/s', $old, $m)) return;
+		$d = json_decode($m[1], true);
+		if (!is_array($d) || empty($d['review'])) return;
+		$d['review']['poster'] = $url;
+		$new = str_replace($m[1], wp_json_encode($d, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_HEX_TAG), $old);
+		kses_remove_filters();
+		wp_update_post(['ID' => $pid, 'post_content' => wp_slash($new)]);
+		kses_init_filters();
+	}
+	/* Browser code: grabs a frame from the video file and draws the review thumbnail on it. */
+	static function thumb_js() {
+		return 'function vaepThumb(f,title){return new Promise(function(ok){var v=document.createElement("video"),u=URL.createObjectURL(f),done=0;v.muted=true;v.playsInline=true;v.preload="auto";function fin(b){if(done)return;done=1;URL.revokeObjectURL(u);ok(b)}setTimeout(function(){fin(null)},20000);v.onerror=function(){fin(null)};v.onloadedmetadata=function(){var d=v.duration||0;v.currentTime=d?Math.min(d*0.3,25):1};v.onseeked=function(){try{var W=1280,H=720,c=document.createElement("canvas");c.width=W;c.height=H;var x=c.getContext("2d"),vw=v.videoWidth,vh=v.videoHeight;if(!vw){fin(null);return}var s=Math.max(W/vw,H/vh);x.fillStyle="#000";x.fillRect(0,0,W,H);x.drawImage(v,(W-vw*s)/2,(H-vh*s)/2,vw*s,vh*s);var g=x.createLinearGradient(0,H*0.35,0,H);g.addColorStop(0,"rgba(0,0,0,0)");g.addColorStop(1,"rgba(0,0,0,.85)");x.fillStyle=g;x.fillRect(0,0,W,H);x.fillStyle="rgba(0,0,0,.25)";x.fillRect(0,0,W,H);x.beginPath();x.arc(W/2,H/2-30,62,0,7);x.fillStyle="rgba(255,255,255,.95)";x.fill();x.beginPath();x.moveTo(W/2-18,H/2-62);x.lineTo(W/2-18,H/2+2);x.lineTo(W/2+34,H/2-30);x.closePath();x.fillStyle="#0071e3";x.fill();x.font="700 26px -apple-system,Inter,Helvetica,Arial,sans-serif";var lb="YOUR LIVESTREAM REVIEW",lw=x.measureText(lb).width+40;x.fillStyle="#0071e3";x.beginPath();x.roundRect?x.roundRect(56,H-178,lw,48,24):x.rect(56,H-178,lw,48);x.fill();x.fillStyle="#fff";x.fillText(lb,76,H-145);var t=String(title||""),fs=60;x.font="800 "+fs+"px -apple-system,Inter,Helvetica,Arial,sans-serif";while(fs>30&&x.measureText(t).width>W-112){fs-=4;x.font="800 "+fs+"px -apple-system,Inter,Helvetica,Arial,sans-serif"}x.fillText(t,56,H-62);c.toBlob(function(b){fin(b)},"image/jpeg",0.85)}catch(e){fin(null)}};v.src=u})}';
+	}
 	static function rec_done($row, $url) {
 		$L = self::decode($row);
 		$notes = $L['notes'];
@@ -292,7 +327,35 @@ final class VAEP_Funnel {
 		global $wpdb;
 		$wpdb->update(self::table(), ['notes' => wp_json_encode($notes)], ['id' => $L['id']]);
 		$plan = self::make_review_plan($L, $url);
-		self::alert_text("VAEP: review plan ready for " . self::who($L) . "\n" . ($plan ?: $url) . "\n\nCheck it, then send it to them." . ($L['phone'] ? "\n" . $L['phone'] : ''));
+		$sent = $plan ? self::send_plan((int) $L['id'], $plan) : 'no plan page';
+		self::alert_text("VAEP: review plan ready for " . self::who($L) . "\n" . ($plan ?: $url) . "\n\n" . ($sent === 'sent' ? 'Texted to them.' : ($sent === 'later' ? 'Texting them at ' . (int) self::opt('start') . ' AM (quiet hours).' : 'Not texted: ' . $sent . '.')) . ($L['phone'] ? "\n" . $L['phone'] : ''));
+	}
+	/* Texts the church its review plan link, once per lead. Outside texting hours it waits for the next start hour. */
+	static function send_plan($id, $plan) {
+		global $wpdb;
+		$row = self::lead_by_id($id);
+		if (!$row) return 'lead not found';
+		$L = self::decode($row);
+		foreach ($L['texts'] as $t) if (($t['stage'] ?? '') === 'plan' && !empty($t['ok'])) return 'already sent';
+		if ((int) $row['opted_out']) return 'opted out';
+		$o = self::opt();
+		if (!$o['key_id'] || !$o['secret'] || !$o['from'] || !$row['phone']) return 'no phone or texting off';
+		$tz = new DateTimeZone($o['tz'] ?: 'America/Chicago');
+		$now = new DateTime('now', $tz);
+		$h = (int) $now->format('G');
+		if ($h < (int) $o['start'] || $h >= (int) $o['end']) {
+			$at = clone $now;
+			if ($h >= (int) $o['end']) $at->modify('+1 day');
+			$at->setTime((int) $o['start'], 5);
+			if (!wp_next_scheduled('vaep_send_plan', [$id, $plan])) wp_schedule_single_event($at->getTimestamp(), 'vaep_send_plan', [$id, $plan]);
+			return 'later';
+		}
+		$msg = "Hey " . ($L['first_name'] ?: 'there') . ", it's Clayton with Stream Sounds. Your livestream review is ready! I listened to " . ($L['church'] ? $L['church'] . "'s" : 'your') . " stream and recorded a short video on what I heard and how we'd fix it: " . $plan;
+		$res = self::send($row['phone'], $msg, $o);
+		$texts = $L['texts'];
+		$texts[] = ['at' => self::now(), 'dir' => 'out', 'stage' => 'plan', 'text' => $msg, 'ok' => $res['ok'], 'info' => $res['info'], 'handle' => $res['handle'] ?? '', 'status' => $res['status'] ?? ''];
+		$wpdb->update(self::table(), ['texts' => wp_json_encode($texts), 'updated_at' => self::now()], ['id' => $id]);
+		return $res['ok'] ? 'sent' : ('send failed: ' . $res['info']);
 	}
 	const REVIEW_TPL = 34318;
 	/* Builds (or updates) the church's review plan page from the lead and the recording. */
@@ -304,7 +367,7 @@ final class VAEP_Funnel {
 			'console' => $e['mixer'] ?? '',
 			'date' => wp_date('M j, Y'),
 			'rep' => 'Clayton',
-			'review' => ['video' => $video],
+			'review' => array_filter(['video' => $video, 'poster' => get_option('vaep_poster_' . $L['id'], '')]),
 			'stream' => !empty($e['stream']) ? ['url' => $e['stream']] : null,
 		]);
 		$content = '<!-- wp:html --><script type="application/json" id="ssp-data">' . wp_json_encode($d, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_HEX_TAG) . '</script><!-- /wp:html -->' . "\n" . '<!-- wp:block {"ref":' . self::REVIEW_TPL . '} /-->';
@@ -312,7 +375,7 @@ final class VAEP_Funnel {
 		foreach ($L['notes'] as $n) if (($n['sys'] ?? '') === 'plan') $pid = (int) ($n['page'] ?? 0);
 		if ($pid && get_post($pid)) {
 			$old = get_post_field('post_content', $pid);
-			if (preg_match('/id="ssp-data">(.*?)<\/script>/s', $old, $m)) { $prev = json_decode($m[1], true); if (is_array($prev)) { $prev['review'] = ['video' => $video]; $d = $prev; $content = '<!-- wp:html --><script type="application/json" id="ssp-data">' . wp_json_encode($d, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_HEX_TAG) . '</script><!-- /wp:html -->' . "\n" . '<!-- wp:block {"ref":' . self::REVIEW_TPL . '} /-->'; } }
+			if (preg_match('/id="ssp-data">(.*?)<\/script>/s', $old, $m)) { $prev = json_decode($m[1], true); if (is_array($prev)) { $prev['review'] = array_filter(['video' => $video, 'poster' => get_option('vaep_poster_' . $L['id'], '')]); $d = $prev; $content = '<!-- wp:html --><script type="application/json" id="ssp-data">' . wp_json_encode($d, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_HEX_TAG) . '</script><!-- /wp:html -->' . "\n" . '<!-- wp:block {"ref":' . self::REVIEW_TPL . '} /-->'; } }
 			kses_remove_filters();
 			wp_update_post(['ID' => $pid, 'post_content' => wp_slash($content)]);
 			kses_init_filters();
@@ -486,6 +549,13 @@ final class VAEP_Funnel {
 		if (isset($b['lost'])) $data['lost'] = $b['lost'] ? 1 : 0;
 		if (isset($b['opted_out'])) $data['opted_out'] = $b['opted_out'] ? 1 : 0;
 		if (!empty($b['resend_text'])) { $data['texted_stage'] = ''; $data['text_due_at'] = self::now(); }
+		/* Admin: text this lead its review plan link now (same message as the automatic one). */
+		if (!empty($b['send_plan']) && current_user_can('manage_options')) {
+			$L0 = self::decode($row); $pid = 0;
+			foreach ($L0['notes'] as $n) if (($n['sys'] ?? '') === 'plan') $pid = (int) ($n['page'] ?? 0);
+			$res = $pid ? self::send_plan($id, get_permalink($pid)) : 'no plan page';
+			return ['send_plan' => $res];
+		}
 		/* Admin: send one custom text to this lead now (never to an opted-out lead). */
 		if (!empty($b['send_text']) && current_user_can('manage_options')) {
 			$o = self::opt();
