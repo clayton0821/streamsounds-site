@@ -386,16 +386,31 @@ final class VAEP_Funnel {
 	/* Booked calls: watch the scheduler's confirm endpoint and move the lead. */
 	static function watch_booking($res, $server, $req) {
 		$route = $req->get_route();
-		if (strpos($route, '/ss/v1/book-confirm') !== 0 && strpos($route, '/ss/v1/agent-book') !== 0) return $res;
+		$isLead = strpos($route, '/ss/v1/book-lead') === 0;
+		if (!$isLead && strpos($route, '/ss/v1/book-confirm') !== 0 && strpos($route, '/ss/v1/agent-book') !== 0) return $res;
 		if (!($res instanceof WP_REST_Response) || $res->get_status() >= 300) return $res;
 		$data = $res->get_data();
 		if (is_array($data) && isset($data['ok']) && !$data['ok']) return $res;
 		$p = json_decode($req->get_body(), true);
 		if (!is_array($p)) $p = $req->get_params();
+		/* The booking page sends the person's details to book-lead, then confirms with only a
+		   lead reference. Remember the details by that reference so the confirm can be matched. */
+		if ($isLead) {
+			$ref = is_array($data) ? (string) ($data['lead'] ?? '') : '';
+			if ($ref !== '') set_transient('vaep_bl_' . md5($ref), self::flatten($p), 6 * HOUR_IN_SECONDS);
+			return $res;
+		}
 		$flat = self::flatten($p);
+		if (!empty($p['lead']) && is_array($saved = get_transient('vaep_bl_' . md5((string) $p['lead'])))) $flat = array_merge($saved, $flat);
 		if (is_array($data)) $flat = array_merge(self::flatten($data, 'res_'), $flat);
 		$email = '';
 		foreach ($flat as $k => $v) if (stripos($k, 'email') !== false && is_email($v)) { $email = strtolower($v); break; }
+		/* Fallback: read the email off the booking record itself. */
+		if (!$email && is_array($data) && !empty($data['booking']) && ($bid = (int) $data['booking'])) {
+			$meta = self::flatten(array_map(function ($v) { return maybe_unserialize(is_array($v) ? reset($v) : $v); }, get_post_meta($bid) ?: []), 'bk_');
+			foreach ($meta as $k => $v) if (is_string($v) && is_email($v) && stripos($v, '@claytonmixes.com') === false) { $email = strtolower($v); break; }
+			$flat = array_merge($meta, $flat);
+		}
 		if (!$email) return $res;
 		$pick = function ($needles) use ($flat) { foreach ($flat as $k => $v) foreach ($needles as $n) if (stripos($k, $n) !== false && $v !== '') return $v; return ''; };
 		$f = ['first_name' => $pick(['first']), 'last_name' => $pick(['last']), 'phone' => preg_replace('/[^0-9+]/', '', $pick(['phone', 'mobile'])), 'church' => $pick(['church'])];
